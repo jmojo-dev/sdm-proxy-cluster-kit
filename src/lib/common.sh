@@ -22,7 +22,8 @@ SDM_BIN="/opt/strongdm/bin/sdm"
 SDM_UNIT="sdm-worker"
 SDM_SYSCONFIG="/etc/sysconfig/sdm-worker"
 SDM_SIDECAR="/home/sdm/.sdm/secretenv.enc"
-SDM_DEFAULT_BIND=":8443"
+SDM_DEFAULT_BIND=":443"     # what the kit writes for a new worker
+SDM_BUILTIN_BIND=":8443"    # what sdm listens on when SDM_BIND_ADDRESS is unset
 KIT_DIR="/opt/sdm-proxy-cluster-kit"
 KIT_LOG_DIR="/var/log/sdm-proxy-cluster-kit"
 KIT_BACKUP_DIR="/var/backups/sdm-proxy-cluster-kit"
@@ -156,6 +157,24 @@ kit_ask() {
   printf -v "$__v" '%s' "$__in"
 }
 
+# kit_read_hidden VAR  - read one line from the terminal without echoing it, but
+# print one dot per character so the operator can see a paste arrived (and how
+# long it was) instead of pasting again. Backspace removes a dot; Ctrl-U clears.
+kit_read_hidden() {
+  local __c __s="" __dot='*'
+  case ${LC_ALL:-${LC_CTYPE:-${LANG:-}}} in *[Uu][Tt][Ff]-8*|*[Uu][Tt][Ff]8*) __dot=$'\u2022';; esac
+  while IFS= read -rs -n1 __c </dev/tty; do
+    case $__c in
+      "") break;;
+      $'\x7f'|$'\b') [ -n "$__s" ] && { __s=${__s%?}; printf '\b \b' >/dev/tty; };;
+      $'\x15') while [ -n "$__s" ]; do __s=${__s%?}; printf '\b \b' >/dev/tty; done;;
+      *) __s+=$__c; printf '%s' "$__dot" >/dev/tty;;
+    esac
+  done
+  printf '\n' >/dev/tty
+  printf -v "$1" '%s' "$__s"; __s=""
+}
+
 # kit_ask_secret VAR "Prompt"  - hidden, entered twice, never echoed, registered for scrub.
 kit_ask_secret() {
   local __v=$1 __p=$2 __a __b __try
@@ -163,8 +182,8 @@ kit_ask_secret() {
   if [ -n "${!__v:-}" ]; then info "$__p: using \$$__v from the environment (value not shown)"; return 0; fi
   kit_noninteractive && kit_die $KIT_EXIT_USAGE "Missing required secret: $__v" "Running non-interactively, so nothing can be prompted for." "export $__v='...' (e.g. from your secrets manager) and re-run"
   for __try in 1 2 3; do
-    printf '  %s?%s %s (hidden): ' "$C_ACC" "$C_RST" "$__p" >/dev/tty; IFS= read -rs __a </dev/tty; printf '\n' >/dev/tty
-    printf '  %s?%s confirm %s: ' "$C_ACC" "$C_RST" "$__p" >/dev/tty;      IFS= read -rs __b </dev/tty; printf '\n' >/dev/tty
+    printf '  %s?%s %s (hidden): ' "$C_ACC" "$C_RST" "$__p" >/dev/tty; kit_read_hidden __a
+    printf '  %s?%s confirm %s: ' "$C_ACC" "$C_RST" "$__p" >/dev/tty;      kit_read_hidden __b
     if [ -z "$__a" ]; then warn "empty value, try again"; continue; fi
     if [ "$__a" != "$__b" ]; then warn "the two entries did not match, try again"; continue; fi
     printf -v "$__v" '%s' "$__a"; __a=""; __b=""; return 0
@@ -506,6 +525,25 @@ kit_anomalies() { local v=$1 out=() t LC_ALL=C
   t=${v//[$'\r\n\t']/}; [[ $t =~ [[:cntrl:]] ]] && out+=("contains control characters")
   local IFS=';'; printf '%s' "${out[*]:-}"; }
 kit_trim() { local v=$1; v=${v#"${v%%[![:space:]]*}"}; printf '%s' "${v%"${v##*[![:space:]]}"}"; }
+# kit_is_secret_key NAME -> 0 when an environment key name holds a credential.
+# Same rules as chk_is_secret_key in check.sh.
+kit_is_secret_key() {
+  case $1 in *SECRET*|*PASSWORD*|*PASSWD*|*TOKEN*|*ACCESS_KEY*|*PRIVATE*|*CREDENTIAL*|*_KEY) return 0;; esac
+  return 1; }
+# kit_envfile_redacted FILE -> the file with credential values, comments and
+# lines that are not KEY=VALUE replaced by their length. Other values are kept.
+kit_envfile_redacted() {
+  local line k
+  while IFS= read -r line || [ -n "$line" ]; do
+    if [[ $line =~ ^[[:space:]]*$ ]]; then printf '\n'
+    elif [[ $line =~ ^[[:space:]]*[\#\;] ]]; then printf '# <comment, %d bytes, not shown>\n' "${#line}"
+    elif [[ $line =~ ^[[:space:]]*(export[[:space:]]+)?([A-Za-z_][A-Za-z0-9_]*)=(.*)$ ]]; then
+      k=${BASH_REMATCH[2]}
+      if kit_is_secret_key "$k"; then printf '%s=<redacted, %d bytes>\n' "$k" "${#BASH_REMATCH[3]}"
+      else printf '%s\n' "$line"; fi
+    else printf '<line not in KEY=VALUE form, %d bytes, not shown>\n' "${#line}"; fi
+  done < "$1"
+}
 kit_html_unescape() { local v=$1; v=${v//&lt;/<}; v=${v//&gt;/>}; v=${v//&quot;/\"}; v=${v//&#39;/\'}; v=${v//&apos;/\'}; v=${v//&amp;/&}; printf '%s' "$v"; }
 kit_urlencode() { local LC_ALL=C s=$1 i c o=""; for ((i=0;i<${#s};i++)); do c=${s:i:1}
   case $c in [a-zA-Z0-9.~_-]) o+=$c;; *) printf -v c '%%%02X' "'$c"; o+=$c;; esac; done; printf '%s' "$o"; }

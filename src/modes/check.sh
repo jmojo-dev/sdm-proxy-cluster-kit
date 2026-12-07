@@ -15,6 +15,8 @@
 # @env KIT_DELINEA_USERNAME_PATH  the resource's username secret path, e.g. 1234?key=Username (empty = skip)
 # @env KIT_DELINEA_PASSWORD_PATH  the resource's password secret path, e.g. 1234?key=Password (empty = skip)
 # @env KIT_RDP_HOST  RDP target host[:port] to test TCP reachability from this worker (empty = skip)
+# @env KIT_ADVERTISED_ADDRESS  the proxy cluster's Advertised Address (host:port, as in the Admin UI) to resolve and connect to from this host (empty = skip)
+# @env KIT_OUTPUT  json = one JSON report on stdout and the human report on stderr, never prompts (same as `check --json`); default text
 # @env KIT_DELINEA_SVC_USERNAME  service-account username, used only when DELINEA_USERNAME is sealed (unreadable by design)
 # @env KIT_DELINEA_SVC_PASSWORD  service-account password, used only when DELINEA_PASSWORD is sealed; never printed
 # @env KIT_DELINEA_CA_FILE  Optional operator-approved CA bundle for live authentication
@@ -29,7 +31,7 @@ chk_reset() {
   CHK_SYSTEMD=0; CHK_CONTAINER=0; CHK_ROOT=0; CHK_UNIT=0; CHK_ENVREAD=0
   CHK_SECRETS_FILE=""; CHK_MOUNT_KEYS=""; CHK_MOUNT_FLAT=""; CHK_SEALED_KEYS=""; CHK_SEALED_OK=0
   CHK_STRAY_KEYS=""; CHK_APP_DOMAIN=""; CHK_APP_SRC=""; CHK_WPROXY=""; CHK_SHELL_PROXY=""
-  CHK_VERSION=""
+  CHK_VERSION=""; CHK_LATEST=""; CHK_AUTOUPDATE=""; CHK_BIND=""; CHK_LPORT=""
   CHK_PSEV=(); CHK_PROBS=(); CHK_FIXES=()
 }
 
@@ -454,7 +456,7 @@ chk_connect() {
     kit_http GET "https://$d/releases/upgrade?software=sdm-cli&os=linux&arch=$a"
     case $HE in
       0) if [ "${HC:0:1}" = 2 ]; then
-           lv=$(jget "$(printf '%s' "$HB" | json_flat)" version)
+           lv=$(jget "$(printf '%s' "$HB" | json_flat)" version); CHK_LATEST=$lv
            ok "HTTPS to $d works (HTTP $HC)"
            [ -n "$lv" ] && info "latest sdm for linux/$a: $lv; installed: ${CHK_VERSION:-unknown}"
          else chk_warn "HTTPS to $d answered HTTP $HC" "curl -sv https://$d/ -o /dev/null      # look for a proxy or captive portal"; fi;;
@@ -467,13 +469,39 @@ cp proxy-ca.crt /usr/local/share/ca-certificates/ && update-ca-certificates     
       *) chk_warn "HTTPS to $d: curl exit $HE: " "curl -sv https://$d/ -o /dev/null";;
     esac
   else info "curl is not installed: HTTPS check skipped (dnf/apt-get install -y curl)"; fi
-  b=$(chk_cfg SDM_BIND_ADDRESS); [ -n "$b" ] || b=$SDM_DEFAULT_BIND
-  port=${b##*:}
+  chk_updates
+  b=$(chk_cfg SDM_BIND_ADDRESS); [ -n "$b" ] || b=$SDM_BUILTIN_BIND
+  port=${b##*:}; CHK_BIND=$b
   if [[ ! $port =~ ^[0-9]+$ ]]; then chk_warn "cannot parse SDM_BIND_ADDRESS '$b'" ""; return; fi
+  CHK_LPORT=$port
   if [ -z "$CHK_PID" ]; then info "worker not running: bind port $port not checked"
   elif chk_listening "$port"; then ok "something listens on tcp/$port (worker bind address $b)"
   else chk_fail "nothing listens on tcp/$port although the worker is running (bind address $b)" "journalctl -u $SDM_UNIT -n 100 --no-pager | grep -iE 'bind|listen|address'"; fi
   chk_firewall "$port"
+}
+
+# Workers update themselves; workers in a cluster take turns during the
+# maintenance window. SDM_DISABLE_UPDATE=true (process env or env file, as the
+# worker sees it) turns that off, so the worker stays on its version.
+chk_updates() {
+  local du cur=$CHK_VERSION lv=$CHK_LATEST fixc
+  du=$(chk_cfg SDM_DISABLE_UPDATE)
+  case $du in
+    1|t|T|true|TRUE|True)
+      CHK_AUTOUPDATE=disabled
+      if kit_envfile_has "$CHK_ENVFILE" SDM_DISABLE_UPDATE; then
+        fixc="sed -i '/^SDM_DISABLE_UPDATE=/d' $CHK_ENVFILE
+systemctl restart $SDM_UNIT      # drops this worker's active sessions; it then updates itself in the maintenance window"
+      else fixc="remove SDM_DISABLE_UPDATE from the unit's Environment= lines or the container's env, then restart the worker"; fi
+      chk_warn "SDM_DISABLE_UPDATE=$du: the worker will not update itself (installed ${cur:-unknown}, latest ${lv:-unknown})" \
+          "$fixc
+or keep it pinned on purpose and update sdm on your own schedule";;
+    *)
+      CHK_AUTOUPDATE=enabled
+      if [ -n "$cur" ] && [ -n "$lv" ] && [ "$cur" != "$lv" ] && [ "$(printf '%s\n%s\n' "$cur" "$lv" | sort -V | head -1)" = "$cur" ]; then
+        info "sdm $cur is behind the latest $lv; the worker updates itself (workers in a cluster take turns during the maintenance window)"
+      fi;;
+  esac
 }
 
 chk_listening() { local p=$1 hx
@@ -491,6 +519,120 @@ chk_firewall() { local p=$1 lst
     if ufw status 2>/dev/null </dev/null | grep -qE "^$p(/tcp)?[[:space:]].*ALLOW"; then ok "ufw allows $p"
     else chk_warn "ufw is active and has no ALLOW rule for $p" "ufw allow $p/tcp"; fi
   else info "no active firewalld/ufw on this host (cloud security groups still apply: allow inbound tcp/$p from the load balancer/gateways)"; fi
+}
+
+# ---------------------------------------------------------------- 3b advertised address
+# Clients connect to the proxy cluster's Advertised Address, not to this host's
+# bind port. Resolve it, work out whether it is this host, then connect to it as
+# a client would: direct (no proxy), and without verifying the certificate,
+# because workers present one from StrongDM's own CA.
+chk_local_addrs() { # this host's addresses, one per line (ip, else the kernel's IPv4 table)
+  if kit_have ip; then ip -o addr show 2>/dev/null </dev/null | awk '{sub(/\/.*/, "", $4); print $4}'
+  else awk '/\|--/{a=$2} /\/32 host LOCAL/{print a}' /proc/net/fib_trie 2>/dev/null; echo ::1; fi
+}
+
+chk_advertised() {
+  local a host port ips ip locals loop="" mine="" others="" lp=$CHK_LPORT
+  local p6='^\[([0-9A-Fa-f:.]+)\]:([0-9]{1,5})$' p4='^([A-Za-z0-9._-]+):([0-9]{1,5})$'
+  chk_ask KIT_ADVERTISED_ADDRESS "Advertised Address of the proxy cluster, host:port as in the Admin UI"
+  a=$(kit_trim "${KIT_ADVERTISED_ADDRESS:-}"); a=${a#*://}; a=${a%/}
+  if [ -z "$a" ]; then
+    info "Advertised Address not tested (export KIT_ADVERTISED_ADDRESS=host:port from Admin UI > Networking > Proxy Clusters)"; return 0; fi
+  port=0
+  if [[ $a =~ $p6 || $a =~ $p4 ]]; then host=${BASH_REMATCH[1]}; port=$((10#${BASH_REMATCH[2]})); fi
+  if [ "$port" -lt 1 ] || [ "$port" -gt 65535 ]; then
+    chk_warn "Advertised Address '${a//[[:cntrl:]]/?}' is not host:port, so it was not tested" \
+        "export KIT_ADVERTISED_ADDRESS=proxy.example.com:443      # exactly as on the proxy cluster in the Admin UI"
+    return 0
+  fi
+  info "Advertised Address $host:$port (clients connect here; this worker listens on port ${lp:-unknown})"
+  if ! kit_have getent; then info "getent is not installed: Advertised Address not tested"; return 0; fi
+  ips=$(getent ahosts "$host" 2>/dev/null </dev/null | awk '!s[$1]++ {print $1}' | tr '\n' ' '); ips=${ips% }
+  if [ -z "$ips" ]; then
+    chk_fail "Advertised Address host $host does not resolve from this host" \
+        "getent ahosts $host      # fix the DNS record; clients must be able to resolve it too"
+    return 0
+  fi
+  ok "DNS $host -> $ips"
+  locals=" $(chk_local_addrs | sort -u | tr '\n' ' ') "
+  for ip in $ips; do
+    case $ip in 127.*|::1) loop+=" $ip";; esac
+    if [[ $locals == *" $ip "* || $ip == 127.* || $ip == ::1 ]]; then mine+=" $ip"; else others+=" $ip"; fi
+  done
+  mine=${mine# }; loop=${loop# }; others=${others# }   # the lists are built with a leading space
+  [ -n "$loop" ] && chk_fail "Advertised Address $host resolves to loopback ($loop): clients on other machines cannot use it" \
+      "set the Advertised Address to a name clients can reach: this host's DNS name, or the load balancer's"
+  if [ -n "$mine" ]; then
+    if [ -z "$lp" ]; then info "it points at this host ($mine); the worker's listen port is unknown, so the ports were not compared"
+    elif [ "$port" = "$lp" ]; then ok "Advertised Address points at this host ($mine) on the worker's listen port $lp"
+    else
+      chk_fail "Advertised Address points at this host ($mine) on port $port, but the worker listens on port $lp (bind address $CHK_BIND)" \
+          "set the Advertised Address to $host:$lp in Admin UI > Networking > Proxy Clusters
+or make the worker listen on $port: set SDM_BIND_ADDRESS=:$port in $CHK_ENVFILE, then systemctl restart $SDM_UNIT"
+      note "ignore this only if a port forward on this host maps $port to $lp"
+    fi
+    [ -n "$others" ] && info "it also resolves to $others (other workers, or a load balancer)"
+  else
+    info "Advertised Address does not point at this host ($ips): it is a load balancer, or a NAT/public address in front of this host"
+    note "whatever is in front must forward TCP $port to port ${lp:-<listen port>} on this worker: a network load balancer"
+    note "with a TCP listener passes TLS through; an application (HTTP) load balancer does not work"
+  fi
+  chk_adv_connect "$host" "$port"
+  info "limit: this test runs from inside the network. It can pass while clients elsewhere still cannot connect"
+  note "(hairpin NAT, a security group that only admits the load balancer, client-side firewalls), so a pass is not proof"
+  note "that clients can reach the worker. Confirm from a client network: curl -k https://$host:$port/  (a worker answers 404)"
+}
+
+# chk_adv_connect HOST PORT : TCP + TLS to the Advertised Address, each failure with its likely cause.
+chk_adv_connect() {
+  local h=$1 p=$2 url out rc w e e2 code tls lp=${CHK_LPORT:-<listen port>} where
+  if ! kit_have curl; then info "curl is not installed: connection to the Advertised Address not tested"; return 0; fi
+  url="https://$h:$p/"; [[ $h == *:* ]] && url="https://[$h]:$p/"
+  where="if it points at this host: make the worker listen on $p, or set the Advertised Address port to $lp
+if it is a load balancer: give it a TCP listener on $p that forwards to port $lp on the workers"
+  out=$(LC_ALL=C curl -q -k -sS --noproxy '*' --proto '=https' --connect-timeout 5 --max-time 10 -o /dev/null \
+        -w '\n__W__ %{http_code} %{time_appconnect}\n' --url "$url" 2>&1 </dev/null); rc=$?
+  w=$(printf '%s\n' "$out" | sed -n 's/^__W__ //p' | tail -1); code=${w%% *}
+  tls=0; [[ ${w#* } == *[1-9]* ]] && tls=1
+  e=$(printf '%s\n' "$out" | grep -m1 '^curl: ' | tr -d '[:cntrl:]' | cut -c1-200)
+  case $rc in
+    0) if [ "$code" = 404 ]; then ok "TLS connection to $h:$p works; HTTP 404 is what a StrongDM worker answers"
+       else chk_warn "TLS connection to $h:$p works, but it answered HTTP $code where a StrongDM worker answers 404; something else may be answering" \
+           "check that $h:$p reaches a worker: a load balancer must forward TCP $p to port $lp without terminating TLS"; fi
+       return 0;;
+    7) # Newer curl says "Could not connect to server" for every connect failure;
+       # bash's /dev/tcp reports the OS reason (refused, no route) on every distro.
+       e2=$(timeout 6 bash -c 'exec 3<>"/dev/tcp/$1/$2"' _ "$h" "$p" 2>&1 </dev/null | tr -d '[:cntrl:]' | cut -c1-200)
+       case "$e $e2" in
+         *[Rr]efused*) chk_fail "connection to the Advertised Address $h:$p was refused: the host answered, but nothing listens on port $p" "$where";;
+         *[Nn]o\ route*|*[Uu]nreachable*) chk_fail "no route from this host to the Advertised Address $h:$p" \
+             "check the routing, security groups and network ACLs between this host and $h";;
+         *) chk_fail "could not connect to the Advertised Address $h:$p" "$where";;
+       esac;;
+    28) case $e in   # curl 7.29 "Operation timed out ... bytes received", 7.8x "SSL connection timeout": connected, TLS stalled
+         *SSL*|*[Oo]peration\ timed*) chk_fail "connected to the Advertised Address $h:$p, but the TLS handshake did not finish within 10s: whatever accepted it is not a worker answering TLS" \
+             "check that $h:$p forwards to port $lp on a running worker (load balancer target port and target health)";;
+         *) chk_fail "connection to the Advertised Address $h:$p timed out: a firewall or security group drops the traffic, or nothing answers there" \
+             "allow inbound tcp/$p to $h (security group / firewall / network ACL)
+for a load balancer: check its listener on $p and that its targets are healthy on port $lp";;
+       esac;;
+    6) chk_fail "curl could not resolve $h although getent can" "getent ahosts $h; cat /etc/resolv.conf";;
+    *) if [ "$tls" = 1 ]; then ok "TLS handshake with $h:$p completed"
+         note "but no HTTP answer followed (curl exit $rc); a StrongDM worker answers HTTP 404"
+         return 0
+       fi
+       case $e in
+         *[Rr]eset*|*EOF*|*eof*|*[Ee]nd\ of\ file*|*SSL_ERROR_SYSCALL*|*SSL_ERROR_ZERO_RETURN*|*[Cc]losed*|*[Bb]roken\ pipe*|*[Ss]end\ failure*|*[Rr]ecv\ failure*)
+           chk_fail "the Advertised Address $h:$p accepted the connection, then closed it before TLS completed" \
+               "a load balancer does this when it has no healthy targets: check its target health on port $lp
+otherwise: check that port $p reaches the worker and not another service";;
+         *) chk_fail "something answers on the Advertised Address $h:$p, but the TLS handshake failed (curl exit $rc): it is probably not a StrongDM worker" \
+               "point $p at the worker's listen port $lp; a load balancer must use a TCP listener that passes TLS through, not an HTTP/TLS listener"
+            [ "$(chk_cfg SDM_TLS_CERT_SOURCE)" = none ] && note "SDM_TLS_CERT_SOURCE=none: this worker expects a load balancer in front of it to terminate TLS";;
+       esac;;
+  esac
+  [ -n "$e" ] && note "$e"
+  return 0
 }
 
 # ---------------------------------------------------------------- 4 logs
@@ -654,7 +796,7 @@ chk_dl_paths() {
   chk_ask KIT_DELINEA_USERNAME_PATH "Username secret path exactly as on the resource (e.g. 1234?key=Username)"
   if [ -z "${KIT_DELINEA_PASSWORD_PATH:-}" ] && ! kit_noninteractive; then
     printf '  Password secret path (hidden, Enter to skip): ' >/dev/tty
-    IFS= read -rs KIT_DELINEA_PASSWORD_PATH </dev/tty || KIT_DELINEA_PASSWORD_PATH=""; printf '\n' >/dev/tty
+    kit_read_hidden KIT_DELINEA_PASSWORD_PATH
   fi
   chk_ask KIT_RDP_HOST "RDP target host[:port] to test from this worker"
   for label in username password; do
@@ -821,7 +963,7 @@ chk_dl_compare() {
   [ -n "$CHK_VAL_PASS" ] || return 0
   kit_noninteractive && { CHK_VAL_PASS=""; return 0; }
   printf '  %s?%s Paste the password that WORKS when typed manually (hidden; Enter alone skips): ' "$C_ACC" "$C_RST" >/dev/tty
-  IFS= read -rs CHK_WANT </dev/tty || CHK_WANT=""; printf '\n' >/dev/tty
+  kit_read_hidden CHK_WANT
   if [ -z "$CHK_WANT" ]; then info "comparison skipped"
   elif [ "$CHK_VAL_PASS" = "$CHK_WANT" ]; then
     ok "the Secret Server value is byte-identical to the working password"
@@ -867,9 +1009,121 @@ chk_report() {
   return 0
 }
 
+# ---------------------------------------------------------------- JSON report (check --json)
+# check --json / KIT_OUTPUT=json prints exactly one JSON document on stdout and
+# nothing else, for fleet runners (SSM Run Command, Ansible) and agents. Its
+# shape follows the Agent CLI Standard envelope: ok, certainty, outcome,
+# message, meta, error, attention, then the "report" payload. The human report
+# goes to stderr (and the transcript), so callers keep the two apart.
+
+# chk_json_str STRING -> CHK_J, the string as a JSON literal. Printable ASCII
+# passes through; quote, backslash and control characters are escaped; UTF-8
+# becomes \uXXXX (surrogate pairs above U+FFFF), and invalid bytes U+FFFD.
+chk_json_str() {
+  local LC_ALL=C s=$1 o="" c i=0 k n b cp len min
+  local -a by
+  CHK_J=""
+  if [[ $s != *[^\ -~]* && $s != *[\"\\]* ]]; then CHK_J="\"$s\""; return 0; fi
+  read -r -a by <<<"$(printf '%s' "$s" | od -An -v -tu1 | tr '\n' ' ')"
+  n=${#by[@]}
+  while [ "$i" -lt "$n" ]; do
+    b=${by[i]}
+    if [ "$b" -lt 128 ]; then
+      c=${s:i:1}; i=$((i+1))
+      case $b in
+        34) o+='\"';; 92) o+='\\';; 10) o+='\n';; 13) o+='\r';; 9) o+='\t';; 8) o+='\b';; 12) o+='\f';;
+        *) if [ "$b" -lt 32 ] || [ "$b" = 127 ]; then printf -v c '\\u%04x' "$b"; fi; o+=$c;;
+      esac
+      continue
+    fi
+    if [ "$b" -ge 194 ] && [ "$b" -le 223 ]; then len=2; cp=$((b & 31)); min=128
+    elif [ "$b" -ge 224 ] && [ "$b" -le 239 ]; then len=3; cp=$((b & 15)); min=2048
+    elif [ "$b" -ge 240 ] && [ "$b" -le 244 ]; then len=4; cp=$((b & 7)); min=65536
+    else len=0; fi
+    for ((k=1; k<len; k++)); do
+      c=${by[i+k]:-0}
+      if [ "$c" -lt 128 ] || [ "$c" -gt 191 ]; then len=0; break; fi
+      cp=$(( (cp << 6) | (c & 63) ))
+    done
+    if [ "$len" = 0 ] || [ "$cp" -lt "$min" ] || [ "$cp" -gt 1114111 ] || { [ "$cp" -ge 55296 ] && [ "$cp" -le 57343 ]; }; then
+      printf -v c '\\u%04x' 65533; o+=$c; i=$((i+1)); continue
+    fi
+    if [ "$cp" -ge 65536 ]; then
+      cp=$((cp - 65536)); printf -v c '\\u%04x\\u%04x' $((55296 + (cp >> 10))) $((56320 + (cp & 1023)))
+    else printf -v c '\\u%04x' "$cp"; fi
+    o+=$c; i=$((i+len))
+  done
+  CHK_J="\"$o\""
+}
+chk_json_arr() { local s o=""; for s in "$@"; do chk_json_str "$s"; o+=",$CHK_J"; done; CHK_J="[${o#,}]"; }   # STRING... -> CHK_J
+chk_json_opt() { if [ -n "$1" ]; then chk_json_str "$1"; else CHK_J=null; fi; }                          # STRING -> CHK_J or null
+
+# chk_json_report RC [aborted] -> the document on fd 6 (the original stdout); sets CHK_JSON_MSG.
+# Findings are the WARN/FAIL lines in the order they were found, each with its fix lines.
+chk_json_report() {
+  local rc=$1 aborted=${2:-} i line res=pass first="" f="" r="" fx m v h code rem
+  local -a lines
+  [ "$KIT_WARN" -gt 0 ] && res=warn
+  [ "$KIT_FAIL" -gt 0 ] && res=fail
+  for ((i=0; i<${#CHK_PROBS[@]}; i++)); do
+    lines=()
+    if [ -n "${CHK_FIXES[i]}" ]; then while IFS= read -r line; do lines+=("$line"); done <<<"${CHK_FIXES[i]}"; fi
+    chk_json_arr ${lines[@]+"${lines[@]}"}; fx=$CHK_J
+    chk_json_str "${CHK_PROBS[i]}"; r+=",$CHK_J"
+    f+=",{\"severity\":\"${CHK_PSEV[i],,}\",\"message\":$CHK_J,\"fix\":$fx}"
+    [ -z "$first" ] && [ "${CHK_PSEV[i]}" = FAIL ] && first=${CHK_PROBS[i]}
+  done
+  CHK_JSON_MSG="check on $(kit_hostname): $KIT_PASS ok, $KIT_WARN warning(s), $KIT_FAIL failure(s)"
+  if [ -n "$aborted" ]; then
+    res=error
+    CHK_JSON_MSG="check on $(kit_hostname) stopped before it finished (exit $rc); the reason is on stderr${KIT_LOG_FILE:+ and in $KIT_LOG_FILE}"
+  elif [ "$rc" != 0 ] && [ -n "$first" ]; then CHK_JSON_MSG+="; first failure: $first"; fi
+  CHK_JSON_MSG=${CHK_JSON_MSG//[[:cntrl:]]/ }
+  chk_json_str "$CHK_JSON_MSG"; m=$CHK_J
+  chk_json_str "$KIT_VERSION"; v=$CHK_J
+  chk_json_str "$(kit_hostname)"; h=$CHK_J
+  local j='{"ok":'
+  if [ "$rc" = 0 ]; then j+=true; else j+=false; fi
+  j+=',"certainty":"read_only","outcome":"read_only","message":'$m
+  j+=',"meta":{"contract":"1","command":["'$KIT_NAME'","check"],"tool_version":'$v'}'
+  if [ "$rc" != 0 ]; then
+    code=failed; [ "$rc" = "$KIT_EXIT_USAGE" ] && code=usage
+    rem="Apply the fixes in report.findings, failures first, then run the check again."
+    [ -n "$aborted" ] && rem="Read the error on stderr or in the transcript, correct it, then run the check again."
+    j+=',"error":{"code":"'$code'","message":'$m',"remediation":{"text":"'$rem'"}}'
+  fi
+  [ -n "$r" ] && j+=',"attention":true,"attention_reasons":['${r#,}']'
+  j+=',"report":{"kit":"'$KIT_NAME'","version":'$v',"mode":"check","hostname":'$h',"result":"'$res'","exit_code":'$rc
+  j+=',"counts":{"ok":'$KIT_PASS',"warn":'$KIT_WARN',"fail":'$KIT_FAIL'}'
+  chk_json_opt "$CHK_VERSION"; j+=',"sdm":{"installed":'$CHK_J
+  chk_json_opt "$CHK_LATEST"; j+=',"latest":'$CHK_J; chk_json_opt "$CHK_AUTOUPDATE"; j+=',"auto_update":'$CHK_J'}'
+  chk_json_opt "${KIT_LOG_FILE:-}"; j+=',"findings":['${f#,}'],"transcript":'$CHK_J'}}'
+  printf '%s\n' "$j" >&6
+  CHK_JSON_DONE=1
+}
+# EXIT handler: a check that stops early (kit_die, Ctrl-C) still prints one
+# document. `rc` is kit_run_exit_handlers' local: the status the script exits with.
+chk_json_abort() {
+  [ "${CHK_JSON_DONE:-0}" = 1 ] && return 0
+  chk_json_report "${rc:-1}" aborted
+  printf 'error: %s\n' "$CHK_JSON_MSG" >&2
+}
+
 # ---------------------------------------------------------------- entry
 mode_check() {
   local rc=0
+  CHK_JSON=0; CHK_JSON_DONE=0; CHK_JSON_MSG=""
+  case ${KIT_OUTPUT:-text} in
+    json) CHK_JSON=1;;
+    text) ;;
+    *) printf 'warning: KIT_OUTPUT=%s is not json or text; using text\n' "${KIT_OUTPUT//[[:cntrl:]]/?}" >&2;;
+  esac
+  if [ "$CHK_JSON" = 1 ]; then
+    exec 6>&1 1>&2            # fd 6 keeps stdout for the document; everything else goes to stderr
+    KIT_NONINTERACTIVE=1      # an agent or fleet runner cannot answer a prompt
+    kit_init_colors           # colour only if stderr is a terminal
+    kit_on_exit chk_json_abort
+  fi
   kit_log_init check
   kit_banner "Check install - read-only health check (changes nothing)"
   chk_reset
@@ -877,9 +1131,14 @@ mode_check() {
   chk_host
   chk_layout
   chk_connect
+  chk_advertised
   chk_logs
   chk_delinea
   kit_summary || rc=$KIT_EXIT_FAIL
   chk_report
+  if [ "$CHK_JSON" = 1 ]; then
+    chk_json_report "$rc"
+    [ "$rc" = 0 ] || printf 'error: %s\n' "$CHK_JSON_MSG" >&2
+  fi
   return $rc
 }

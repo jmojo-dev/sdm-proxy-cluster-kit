@@ -90,12 +90,14 @@ if prep_need script >/dev/null 2>&1 && ! ck_script_ok; then
 elif prep_need script >/dev/null 2>&1; then
   printf 'SDM_HOME=/home/sdm/.sdm\nSDM_LOG_OUTPUT=stdout\n' > /etc/sysconfig/sdm-worker
   ck_worker SDM_HOME=/home/sdm/.sdm SDM_LOG_OUTPUT=stdout DELINEA_USERNAME=svc_sdm 'DELINEA_PASSWORD=S3cr&t +%x'
-  # Inputs in prompt order: URL, user path, password path, RDP host, working password.
-  # Wait for each prompt to appear before answering (fixed sleeps were flaky on
-  # slow images: centos:7's script(1) dropped input sent before the prompt).
+  # Inputs in prompt order: Advertised Address (skipped), URL, user path, password
+  # path, RDP host, working password. Wait for each prompt to appear before
+  # answering (fixed sleeps were flaky on slow images: centos:7's script(1)
+  # dropped input sent before the prompt).
   : > "$O"
   ck_wait() { local i; for i in $(seq 1 300); do grep -qF -- "$1" "$O" 2>/dev/null && { sleep 0.3; return 0; }; sleep 0.2; done; return 0; }
-  { ck_wait 'Server URL set on the secret store';   printf '%s\n' "$URL"
+  { ck_wait 'Advertised Address of the proxy cluster'; printf '\n'
+    ck_wait 'Server URL set on the secret store';   printf '%s\n' "$URL"
     ck_wait 'Username secret path';                 printf '%s\n' '1234?key=Username'
     ck_wait 'Password secret path';                 printf '%s\n' '1234?key=Password'
     ck_wait 'RDP target host';                      printf '\n'

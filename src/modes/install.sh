@@ -15,18 +15,23 @@
 # @env DELINEA_USERNAME  Delinea Secret Server username, sealed into the node secret store
 # @env DELINEA_PASSWORD  Delinea Secret Server password, sealed into the node secret store (never printed)
 # @env DELINEA_SERVER_URL  Optional Delinea server URL written to /etc/sysconfig/sdm-worker (blank = configured on the secret store in the Admin UI)
-# @env SDM_BIND_ADDRESS  Worker listen address (default :8443; never prompted)
+# @env SDM_BIND_ADDRESS  Worker listen address, host:port or :port (default :443 for a new worker, or the existing worker's address; skips the "how will clients reach this worker" question)
 # @env KIT_ASSUME_YES  1 = accept the install summary and other yes/no confirmations when non-interactive
 # @env KIT_BACKUP_CERT  Path to a root-protected PEM encryption certificate for foreign-install backups; keep the private key offline
 # @env KIT_REPLACE  yes = allow replacing a foreign StrongDM install when non-interactive (instead of typing REPLACE)
 # @env KIT_FORCE_REINSTALL  yes = reprovision the CLI, sealed keys and unit on an existing worker
 # @env KIT_START_TIMEOUT  Seconds to wait for the worker to come up (default 90)
+# @env KIT_WORKER_PROXY  yes|no - write this shell's HTTPS_PROXY (and NO_PROXY) into /etc/sysconfig/sdm-worker (asked once when a proxy is set; default when unset and non-interactive: yes)
+# @env KIT_CA_BUNDLE  Path to the PEM CA certificate of a TLS-inspecting proxy. Trusted for the kit's downloads and, with the system CAs, as the worker's SSL_CERT_FILE
 # ============================================================================
 
 INST_TOTAL=13
 INST_STATE_FILE="$KIT_DIR/install.state"       # root 0600: key fingerprint, domain, bind
 INST_PENDING_FILE="$KIT_DIR/activation.pending" # root 0600: interrupted provisioning or activation
 INST_REPLACED_LIST="$KIT_DIR/replaced.list"    # foreign items already backed up + stopped
+INST_SIDECAR_PREV="$SDM_SIDECAR.pre-rotation"   # sdm 0600: sealed pair kept until a rotated key is verified
+INST_CA_DIR=/etc/sdm-proxy-cluster-kit          # root 0755, readable by the service account
+INST_CA_FILE="$INST_CA_DIR/ca-bundle.pem"      # root 0644: system CAs + KIT_CA_BUNDLE, the worker's SSL_CERT_FILE
 
 # ---------------------------------------------------------------- small helpers
 inst_abort() { printf '\n'; info "Aborted by the operator. Nothing further was changed."; exit "$KIT_EXIT_ABORTED"; }
@@ -45,6 +50,14 @@ inst_bind_port() { local b=${1:-$SDM_DEFAULT_BIND}; printf '%s' "${b##*:}"; }
 inst_key_fp() { printf 'sdm-proxy-cluster-kit:v1\n%s\n%s' "$SDM_PROXY_CLUSTER_ACCESS_KEY" "$SDM_PROXY_CLUSTER_SECRET_KEY" | sha256sum | awk '{print $1}'; }
 
 inst_state_get() { kit_envfile_get "$INST_STATE_FILE" "$1" 2>/dev/null; }
+# same | changed | unknown: the entered pair against the recorded fingerprint.
+# ROTATE_FROM marks an unfinished rotation, after which the sealed pair is uncertain.
+inst_key_change() {
+  local fp; fp=$(inst_state_get KEY_FP)
+  if [ -z "$fp" ]; then echo unknown
+  elif [ "$fp" != "$(inst_key_fp)" ] || [ -n "$(inst_state_get ROTATE_FROM)" ]; then echo changed
+  else echo same; fi
+}
 inst_state_set() {
   kit_private_dir "$KIT_DIR" || return 1
   kit_envfile_set "$INST_STATE_FILE" "$1" "$2"
@@ -103,6 +116,26 @@ inst_delinea_sealed() { inst_sealed_keys && inst_sealed_has DELINEA_USERNAME && 
 
 # Does a file contain a secret value? Pure bash: the value never hits argv.
 inst_file_contains() { local f=$1 v=$2 c; [ -n "$v" ] && [ -r "$f" ] || return 1; c=$(cat "$f" 2>/dev/null); [[ $c == *"$v"* ]]; }
+
+# Proxy URLs can carry user:password. Show scheme://host:port only.
+inst_proxy_display() {
+  local u=$1 scheme rest
+  [ -n "$u" ] || { printf 'none'; return; }
+  scheme=http; rest=$u
+  if [[ $u == *://* ]]; then scheme=${u%%://*}; rest=${u#*://}; fi
+  if [[ $rest == *@* ]]; then
+    rest=${rest##*@}; printf '%s://%s  (credentials hidden)' "$scheme" "${rest%%[/?#]*}"
+  else
+    printf '%s://%s' "$scheme" "${rest%%[/?#]*}"
+  fi
+}
+inst_proxy_userinfo() { local r=${1#*://}; [[ $r == *@* ]] && printf '%s' "${r%@*}"; }
+# http(s)://[user:pass@]host[:port][/]. systemd reads quotes and backslashes in
+# environment files, so credentials must be percent-encoded.
+inst_proxy_valid() {
+  local re='^https?://([^@/?#"\\[:space:][:cntrl:]]+@)?([A-Za-z0-9.-]+|\[[0-9A-Fa-f:.]+\])(:[0-9]{1,5})?/?$'
+  [[ $1 =~ $re && $1 != *\'* ]]
+}
 
 # ============================================================================
 # STEP 1: preflight
@@ -224,11 +257,42 @@ inst_collect() {
       kit_die $KIT_EXIT_USAGE "DELINEA_SERVER_URL must be an https:// URL." "" "export DELINEA_SERVER_URL=https://yourtenant.secretservercloud.com   # or leave it unset"
   fi
 
-  # Bind address (env only).
-  INST_BIND=$(kit_trim "${SDM_BIND_ADDRESS:-$SDM_DEFAULT_BIND}")
-  [[ $INST_BIND =~ ^[^[:space:]]*:[0-9]+$ ]] || kit_die $KIT_EXIT_USAGE "SDM_BIND_ADDRESS '$INST_BIND' is not host:port or :port." "" "export SDM_BIND_ADDRESS=:8443"
+  inst_collect_proxy
+
+  # Bind address. A new worker asks how clients reach it: directly on :443, or
+  # through a load balancer that forwards to :8443. An existing worker (one
+  # with an environment file) keeps its address, so a repair never moves the
+  # port by surprise; with no SDM_BIND_ADDRESS it listens on sdm's built-in port.
+  local def_bind reach="" port_in=""
+  INST_REACH=""
+  if [ -e "$SDM_SYSCONFIG" ]; then
+    def_bind=$(inst_strip_quotes "$(kit_envfile_get "$SDM_SYSCONFIG" SDM_BIND_ADDRESS)"); def_bind=${def_bind:-$SDM_BUILTIN_BIND}
+  else
+    def_bind=$SDM_DEFAULT_BIND
+  fi
+  if [ -z "${SDM_BIND_ADDRESS:-}" ] && ! kit_noninteractive; then
+    if [ -e "$SDM_SYSCONFIG" ]; then
+      kit_confirm "The worker listens on port $(inst_bind_port "$def_bind"). Change the port?" n && reach=other
+    else
+      kit_pick reach "How will StrongDM clients reach this worker?" \
+        "Directly, on port 443" \
+        "Through a load balancer that forwards to this worker on port 8443" \
+        "Another port"
+    fi
+    case $reach in
+      Directly*) SDM_BIND_ADDRESS=":443"; INST_REACH=direct;;
+      Through*)  SDM_BIND_ADDRESS=":8443"; INST_REACH=lb;;
+      Another*|other)
+        kit_ask port_in "Listen port (1-65535)"
+        port_in=$(kit_trim "$port_in")
+        [[ $port_in =~ ^[0-9]+$ ]] || kit_die $KIT_EXIT_USAGE "Port '$port_in' is not a number." "" "Re-run and enter a port such as 8443, or export SDM_BIND_ADDRESS=:8443"
+        SDM_BIND_ADDRESS=":$port_in";;
+    esac
+  fi
+  INST_BIND=$(kit_trim "${SDM_BIND_ADDRESS:-$def_bind}")
+  [[ $INST_BIND =~ ^[^[:space:]]*:[0-9]+$ ]] || kit_die $KIT_EXIT_USAGE "SDM_BIND_ADDRESS '$INST_BIND' is not host:port or :port." "" "export SDM_BIND_ADDRESS=:443"
   local port; port=$(inst_bind_port "$INST_BIND")
-  { [ "$port" -ge 1 ] && [ "$port" -le 65535 ]; } 2>/dev/null || kit_die $KIT_EXIT_USAGE "Port $port is out of range." "" "export SDM_BIND_ADDRESS=:8443"
+  { [ "$port" -ge 1 ] && [ "$port" -le 65535 ]; } 2>/dev/null || kit_die $KIT_EXIT_USAGE "Port $port is out of range." "" "export SDM_BIND_ADDRESS=:443"
 
   # Summary (shapes only, never values).
   kit_section "Please confirm"
@@ -236,7 +300,20 @@ inst_collect() {
   printf '    %-26s %s\n' "region" "$SDM_APP_DOMAIN"
   printf '    %-26s %s\n' "access key" "hidden  ($(kit_shape "$SDM_PROXY_CLUSTER_ACCESS_KEY"))"
   printf '    %-26s %s\n' "secret key" "hidden  ($(kit_shape "$SDM_PROXY_CLUSTER_SECRET_KEY"))"
+  case $(inst_key_change) in
+    same) printf '    %-26s %s\n' "cluster key" "unchanged (matches the sealed pair)";;
+    changed)
+      printf '    %-26s %s\n' "cluster key" "ROTATING: the pair above replaces the sealed pair"
+      note "the worker restarts and its active sessions drop; clients reconnect through other workers"
+      note "the worker keeps its identity ($SDM_HOME_DIR/state.kv); keep the old key in the Admin UI until this worker is verified"
+      [ -z "$(inst_state_get ROTATE_FROM)" ] || note "an earlier rotation on this worker did not finish; the pair above is sealed and verified again";;
+  esac
   printf '    %-26s %s\n' "bind address" "$INST_BIND"
+  case $INST_REACH in
+    direct) printf '    %-26s %s\n' "Advertised Address to set" "this host's DNS name:$port  (Admin UI > Networking > Proxy Clusters)";;
+    lb)     printf '    %-26s %s\n' "Advertised Address to set" "the load balancer's DNS name and listener port, not this host"
+            note "point the load balancer's target group and TCP health check at port $port on each worker";;
+  esac
   if [ "$INST_DELINEA" = yes ]; then
     if [ "$INST_KEEP_DELINEA" = 1 ]; then
       info "Keeping existing sealed Delinea credentials. Use KIT_ROTATE_DELINEA=yes to apply new values."
@@ -247,6 +324,20 @@ inst_collect() {
     printf '    %-26s %s\n' "Delinea server URL" "${DELINEA_SERVER_URL:-(from the secret store in the Admin UI)}"
   else
     printf '    %-26s %s\n' "Delinea Secret Server" "not used"
+  fi
+  if [ -n "$INST_PROXY_URL" ]; then
+    printf '    %-26s %s\n' "HTTPS proxy" "$(inst_proxy_display "$INST_PROXY_URL")"
+    if [ "$INST_WORKER_PROXY" = yes ]; then
+      printf '    %-26s %s\n' "worker proxy" "HTTPS_PROXY${INST_NO_PROXY:+ and NO_PROXY} written to $SDM_SYSCONFIG"
+      [ -z "$(inst_proxy_userinfo "$INST_PROXY_URL")" ] ||
+        note "the proxy credentials are stored in plaintext in $SDM_SYSCONFIG (root only, mode 0600)"
+    else
+      printf '    %-26s %s\n' "worker proxy" "not written (the kit's downloads only)"
+    fi
+  fi
+  if [ -n "$INST_CA_PEM" ]; then
+    printf '    %-26s %s\n' "proxy CA certificate" "$KIT_CA_BUNDLE  ($INST_CA_COUNT certificate(s)${INST_CA_SUBJECT:+, $INST_CA_SUBJECT})"
+    note "installed with the system CAs as $INST_CA_FILE; the worker's SSL_CERT_FILE points at it"
   fi
   if kit_noninteractive && [ "${KIT_ASSUME_YES:-}" != 1 ]; then
     kit_die $KIT_EXIT_USAGE "Non-interactive install needs explicit consent." "There is no terminal to confirm the summary above on." "export KIT_ASSUME_YES=1 and re-run"
@@ -271,6 +362,74 @@ inst_clean_secret() {
   return 0
 }
 
+# Egress proxy and TLS inspection. Asks nothing unless this shell uses a proxy.
+# curl reads https_proxy/HTTPS_PROXY and CURL_CA_BUNDLE itself, so the kit's
+# downloads already use them; this decides what the worker gets.
+inst_collect_proxy() {
+  local a cur cur_no
+  INST_PROXY_URL=$(kit_trim "${https_proxy:-${HTTPS_PROXY:-}}"); INST_NO_PROXY=${no_proxy:-${NO_PROXY:-}}
+  INST_NO_PROXY=${INST_NO_PROXY//[[:space:]]/}
+  INST_WORKER_PROXY=no; INST_CA_PEM=""; INST_CA_COUNT=0; INST_CA_SUBJECT=""
+  kit_secret_register INST_PROXY_URL
+  if [ -n "$INST_PROXY_URL" ]; then
+    [[ $INST_PROXY_URL == *://* ]] || INST_PROXY_URL="http://$INST_PROXY_URL"
+    inst_proxy_valid "$INST_PROXY_URL" || kit_die $KIT_EXIT_USAGE "HTTPS_PROXY is not a URL the worker can use ($(inst_proxy_display "$INST_PROXY_URL"))." \
+      "Expected http://host:port or https://host:port, optionally with user:password@. Quotes, spaces and backslashes are not allowed." \
+      "export HTTPS_PROXY=http://proxy.example.com:3128   # percent-encode special characters in a password"
+    [[ $INST_NO_PROXY != *[\"\'\\]* ]] || kit_die $KIT_EXIT_USAGE "NO_PROXY contains quotes or backslashes." "" "export NO_PROXY=localhost,127.0.0.1,.internal.example.com"
+  fi
+  a=$(printf '%s' "${KIT_WORKER_PROXY:-}" | tr '[:upper:]' '[:lower:]')
+  case "$a" in
+    yes|y|true|1)
+      [ -n "$INST_PROXY_URL" ] || kit_die $KIT_EXIT_USAGE "KIT_WORKER_PROXY=yes, but HTTPS_PROXY is not set in this shell." "" "export HTTPS_PROXY=http://proxy.example.com:3128 and re-run"
+      INST_WORKER_PROXY=yes;;
+    no|n|false|0) ;;
+    "")
+      if [ -n "$INST_PROXY_URL" ]; then
+        cur=$(inst_strip_quotes "$(kit_envfile_get "$SDM_SYSCONFIG" HTTPS_PROXY)")
+        cur_no=$(inst_strip_quotes "$(kit_envfile_get "$SDM_SYSCONFIG" NO_PROXY)")
+        if [ "$cur" = "$INST_PROXY_URL" ] && { [ -z "$INST_NO_PROXY" ] || [ "$cur_no" = "$INST_NO_PROXY" ]; }; then
+          INST_WORKER_PROXY=yes
+        elif kit_noninteractive; then
+          INST_WORKER_PROXY=yes; info "the worker will use HTTPS_PROXY from this shell (KIT_WORKER_PROXY=no keeps it out)"
+        elif kit_confirm "This shell uses the HTTPS proxy $(inst_proxy_display "$INST_PROXY_URL"). Should the worker use it too?" y; then
+          INST_WORKER_PROXY=yes
+        fi
+        cur=""
+      fi;;
+    *) kit_die $KIT_EXIT_USAGE "KIT_WORKER_PROXY must be yes or no (got '$KIT_WORKER_PROXY')." "" "export KIT_WORKER_PROXY=yes   # or no";;
+  esac
+  if [ -z "${KIT_CA_BUNDLE:-}" ] && [ -n "$INST_PROXY_URL" ] && ! kit_noninteractive; then
+    kit_ask KIT_CA_BUNDLE "CA certificate (PEM file) if the proxy inspects TLS, Enter to skip" ""
+  fi
+  KIT_CA_BUNDLE=$(kit_trim "${KIT_CA_BUNDLE:-}")
+  [ -z "$KIT_CA_BUNDLE" ] || inst_read_ca "$KIT_CA_BUNDLE"
+}
+
+# inst_read_ca FILE : load and check a PEM CA certificate into INST_CA_PEM.
+# The kit later installs this copy, not the file, so it cannot change in between.
+inst_read_ca() {
+  local f=$1 fix="export KIT_CA_BUNDLE=/path/to/proxy-ca.pem   # PEM, -----BEGIN CERTIFICATE-----"
+  [ -f "$f" ] && [ -r "$f" ] || kit_die $KIT_EXIT_USAGE "KIT_CA_BUNDLE '$f' is not a readable file." "" "$fix"
+  [ "$(stat -L -c %s -- "$f")" -le 1048576 ] || kit_die $KIT_EXIT_USAGE "KIT_CA_BUNDLE '$f' is larger than 1 MiB." "" "$fix"
+  INST_CA_PEM=$(cat -- "$f") || kit_die $KIT_EXIT_USAGE "Cannot read KIT_CA_BUNDLE '$f'." "" "$fix"
+  if [[ $INST_CA_PEM == *"PRIVATE KEY"* ]]; then
+    INST_CA_PEM=""
+    kit_die $KIT_EXIT_USAGE "KIT_CA_BUNDLE '$f' contains a private key." "Only the CA certificate is needed. Never give the kit or the worker the proxy's private key." "$fix"
+  fi
+  INST_CA_COUNT=$(grep -c -- '-----BEGIN CERTIFICATE-----' <<<"$INST_CA_PEM")
+  [ "$INST_CA_COUNT" -ge 1 ] || kit_die $KIT_EXIT_USAGE "KIT_CA_BUNDLE '$f' is not a PEM certificate." \
+    "No -----BEGIN CERTIFICATE----- line. A .cer or .der file is usually binary DER." \
+    "openssl x509 -inform der -in proxy-ca.cer -out proxy-ca.pem
+$fix"
+  if kit_have openssl; then
+    openssl x509 -noout <<<"$INST_CA_PEM" >/dev/null 2>&1 ||
+      kit_die $KIT_EXIT_USAGE "openssl cannot read the certificate in KIT_CA_BUNDLE '$f'." "" "openssl x509 -in '$f' -noout -text"
+    INST_CA_SUBJECT=$(openssl x509 -noout -subject <<<"$INST_CA_PEM" 2>/dev/null | sed 's/^subject= *//' | tr -d '\r' | head -1)
+  fi
+  ok "proxy CA certificate: $INST_CA_COUNT certificate(s) in $f"
+}
+
 # ============================================================================
 # STEP 3 / 4: dependencies and reachability
 # ============================================================================
@@ -281,15 +440,44 @@ inst_deps() {
   ok "curl, unzip and sha256sum are available"
 }
 
+# Go and curl read one CA file each, so join the system CAs and the proxy CA.
+# The private copy serves the kit's own curl calls; step 9 installs it for the worker.
+inst_ca_stage() {
+  local f sys="" q
+  [ -n "${INST_CA_PEM:-}" ] || return 0
+  for f in /etc/pki/tls/certs/ca-bundle.crt /etc/ssl/certs/ca-certificates.crt \
+           /etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem /etc/ssl/ca-bundle.pem /etc/ssl/cert.pem; do
+    [ -f "$f" ] && [ -s "$f" ] && { sys=$f; break; }
+  done
+  kit_private_dir "$KIT_DIR" || inst_failed "Unsafe administrative directory."
+  INST_CA_STAGED=$(mktemp "$KIT_DIR/ca-bundle.XXXXXX") || inst_failed "Cannot stage the CA bundle."
+  printf -v q 'rm -f -- %q' "$INST_CA_STAGED"; kit_on_exit "$q"
+  { if [ -n "$sys" ]; then cat -- "$sys" && printf '\n'; fi; printf '%s\n' "$INST_CA_PEM"; } > "$INST_CA_STAGED" ||
+    inst_failed "Cannot stage the CA bundle."
+  export CURL_CA_BUNDLE="$INST_CA_STAGED"
+  if [ -n "$sys" ]; then info "trusting the proxy CA together with the system CAs from $sys"
+  else warn "no system CA bundle found; the kit and the worker trust only the proxy CA in $KIT_CA_BUNDLE"; fi
+}
+
 inst_reach() {
   kit_step 4 $INST_TOTAL "Can this host reach $SDM_APP_DOMAIN:443?"
   if kit_tcp_ok "$SDM_APP_DOMAIN" 443; then ok "TCP 443 to $SDM_APP_DOMAIN is open"; return 0; fi
   if [ -n "${https_proxy:-${HTTPS_PROXY:-}}" ]; then
     kit_http GET "https://$SDM_APP_DOMAIN/"
     if [ "$HE" = 0 ] && [ "$HC" != 000 ]; then
-      warn "direct TCP 443 is blocked, but $SDM_APP_DOMAIN answers through the HTTPS proxy (HTTP $HC)"
-      note "the worker also needs the proxy: add HTTPS_PROXY=... to $SDM_SYSCONFIG after the install"
+      if [ "${INST_WORKER_PROXY:-no}" = yes ]; then
+        ok "$SDM_APP_DOMAIN answers through the HTTPS proxy (HTTP $HC); the worker will use the proxy too"
+      else
+        warn "direct TCP 443 is blocked, but $SDM_APP_DOMAIN answers through the HTTPS proxy (HTTP $HC)"
+        note "the worker will not use the proxy, so it cannot connect: re-run with KIT_WORKER_PROXY=yes"
+      fi
       return 0
+    fi
+    if [ "$HE" = 60 ]; then
+      kit_die $KIT_EXIT_PRECOND "The HTTPS proxy presents a certificate this host does not trust." \
+        "The proxy inspects TLS and re-signs $SDM_APP_DOMAIN with its own CA (curl exit 60)." \
+        "export KIT_CA_BUNDLE=/path/to/proxy-ca.pem   # the proxy's CA certificate, PEM
+re-run the kit"
     fi
   fi
   kit_die $KIT_EXIT_PRECOND "Cannot open TCP 443 to $SDM_APP_DOMAIN." \
@@ -309,7 +497,7 @@ export HTTPS_PROXY=http://proxy:port and re-run"
 inst_analyze() {
   INST_FINDINGS=(); INST_REPAIRS=(); INST_REINSTALL=(); INST_FOREIGN_UNITS=(); INST_FOREIGN_DIRS=()
   INST_FOREIGN_ENVS=(); INST_FOREIGN_PIDS=(); INST_PID_START=(); INST_INFO=()
-  INST_OURS=0; INST_NEED_BINARY=0; INST_KEYS_UNKNOWN=0; INST_SIDECAR_BAD=0
+  INST_OURS=0; INST_NEED_BINARY=0; INST_KEYS_UNKNOWN=0; INST_SIDECAR_BAD=0; INST_ROTATE_KEYS=0
   INST_PLAINTEXT_KEYS=0; INST_PREV_ENV=()
   local u user envf exec wd envs f d line pid puser role exe h sdmhome n
 
@@ -414,7 +602,10 @@ then re-run this kit"
   [ "$INST_OURS" = 1 ] && inst_health
   if [ ${#INST_FOREIGN_UNITS[@]} -gt 0 ] || [ ${#INST_FOREIGN_DIRS[@]} -gt 0 ] || [ ${#INST_FOREIGN_ENVS[@]} -gt 0 ] || [ ${#INST_FOREIGN_PIDS[@]} -gt 0 ]; then
     INST_CLASS=FOREIGN
+    # Replacing a foreign install re-provisions ours too; the new pair is sealed then.
+    if [ "$INST_ROTATE_KEYS" = 1 ]; then INST_ROTATE_KEYS=0; INST_REINSTALL+=("the keys you entered differ from the installed ones"); fi
   elif [ "$INST_OURS" = 1 ]; then
+    [ "$INST_ROTATE_KEYS" = 0 ] || INST_REPAIRS+=("the proxy cluster key changes: the new pair is sealed and verified (key rotation)")
     if [ ${#INST_REPAIRS[@]} -eq 0 ] && [ ${#INST_REINSTALL[@]} -eq 0 ]; then INST_CLASS=OURS-HEALTHY; else INST_CLASS=OURS-NEEDS-REPAIR; fi
   else
     INST_CLASS=NONE
@@ -429,7 +620,7 @@ inst_health() {
 
   ad=$(inst_strip_quotes "$(kit_envfile_get "$SDM_SYSCONFIG" SDM_APP_DOMAIN)"); ad=${ad:-app.strongdm.com}
   [ "$ad" = "$SDM_APP_DOMAIN" ] || INST_REINSTALL+=("region changes from $ad to $SDM_APP_DOMAIN")
-  ab=$(inst_strip_quotes "$(kit_envfile_get "$SDM_SYSCONFIG" SDM_BIND_ADDRESS)"); ab=${ab:-$SDM_DEFAULT_BIND}
+  ab=$(inst_strip_quotes "$(kit_envfile_get "$SDM_SYSCONFIG" SDM_BIND_ADDRESS)"); ab=${ab:-$SDM_BUILTIN_BIND}
   [ "$ab" = "$INST_BIND" ] || INST_REINSTALL+=("bind address changes from $ab to $INST_BIND")
   [ "$(kit_envfile_get "$SDM_SYSCONFIG" SDM_LOG_OUTPUT)" = stdout ] || INST_REPAIRS+=("SDM_LOG_OUTPUT=stdout missing from $SDM_SYSCONFIG")
 
@@ -456,7 +647,7 @@ inst_health() {
   if [ $sealed = 1 ]; then
     fp=$(inst_state_get KEY_FP)
     if [ -z "$fp" ]; then INST_KEYS_UNKNOWN=1
-    elif [ "$fp" != "$(inst_key_fp)" ]; then INST_REINSTALL+=("the keys you entered differ from the installed ones")
+    elif [ "$(inst_key_change)" = changed ]; then INST_ROTATE_KEYS=1
     fi
   fi
 
@@ -475,6 +666,10 @@ inst_health() {
     provision) INST_REINSTALL+=("an earlier provisioning attempt was interrupted");;
     activate) INST_REPAIRS+=("worker settings from an earlier attempt still need activation");;
   esac
+  # A key change alone is a rotation: reseal, restart and verify, nothing else.
+  if [ "$INST_ROTATE_KEYS" = 1 ] && [ ${#INST_REINSTALL[@]} -gt 0 ]; then
+    INST_ROTATE_KEYS=0; INST_REINSTALL+=("the keys you entered differ from the installed ones")
+  fi
   # Port in use by something else is diagnosed at start (step 11).
   return 0
 }
@@ -504,7 +699,7 @@ inst_report_and_decide() {
     kit_die $KIT_EXIT_PRECOND "Port $port is already in use by another program." \
       "The worker listens on $INST_BIND and would fail to start." \
 "ss -ltnp 'sport = :$port'          # see who owns it
-stop that program, or choose another port: export SDM_BIND_ADDRESS=:8444"
+stop that program, or re-run and choose a custom port (or export SDM_BIND_ADDRESS=:8443)"
   fi
 
   # Decide what to do.
@@ -531,6 +726,13 @@ stop that program, or choose another port: export SDM_BIND_ADDRESS=:8444"
     kit_confirm "Re-install the worker now?" y || inst_abort
     INST_DO_INSTALL=1; return 0
   fi
+  if [ "$INST_ROTATE_KEYS" = 1 ] && [ "${KIT_FORCE_REINSTALL:-}" != yes ]; then
+    warn "rotating the proxy cluster key. The worker restarts and its active sessions drop."
+    note "It keeps its identity ($SDM_HOME_DIR/state.kv) and CLI. If the new key does not authenticate, the kit restores the previous sealed pair."
+    kit_confirm "Rotate the cluster key on this worker now?" y || inst_abort
+    return 0
+  fi
+  INST_ROTATE_KEYS=0
   if [ "$INST_KEYS_UNKNOWN" = 1 ]; then
     warn "the installed keys are sealed and cannot be read back, so the kit cannot tell whether you entered the same keys."
     note "If you rotated the keys, choose re-install (or KIT_FORCE_REINSTALL=yes). Otherwise the install is kept as is."
@@ -1087,6 +1289,76 @@ inst_run_install() {
   INST_NEED_RESTART=1
 }
 
+# ---------------------------------------------------------------- key rotation
+# StrongDM accepts several keys per proxy cluster, so a worker moves to a new
+# key while the old one still works. Only the sealed pair and its fingerprint
+# change; state.kv (the worker's identity), the CLI and the unit stay as they are.
+# The previous sealed file is kept until the worker authenticates with the new
+# pair, and ROTATE_FROM records its fingerprint so an interrupted run can finish.
+inst_rotate_keys() {
+  local fp
+  fp=$(inst_state_get KEY_FP)
+  if [ -z "$(inst_state_get ROTATE_FROM)" ]; then
+    kit_as_worker "$SDM_HOME_DIR" cp -p -- "$SDM_SIDECAR" "$INST_SIDECAR_PREV" ||
+      inst_failed "Cannot keep a copy of the sealed key pair before rotation. Nothing was changed."
+    inst_state_set ROTATE_FROM "$fp" || inst_failed "Cannot record the key rotation. Nothing was changed."
+  fi
+  inst_mark_pending
+  inst_seal_pair
+  inst_state_set KEY_FP "$(inst_key_fp)" || inst_failed "Cannot save installation state."
+  inst_write_environment
+  ok "sealed the new proxy cluster key pair; the previous pair is kept until the worker authenticates"
+}
+
+# Drop the previous sealed pair once the worker runs on the recorded one.
+inst_rotation_finish() {
+  [ -n "$(inst_state_get ROTATE_FROM)" ] || return 0
+  kit_as_worker "$SDM_HOME_DIR" rm -f -- "$INST_SIDECAR_PREV" || { warn "could not remove $INST_SIDECAR_PREV"; return 0; }
+  kit_envfile_unset "$INST_STATE_FILE" ROTATE_FROM || warn "could not clear the finished key rotation from $INST_STATE_FILE"
+}
+
+# Start and verify after a rotation. On failure, put the previous pair back
+# and verify that, so the operator learns whether the key was the problem.
+inst_rotation_activate() {
+  local prev rc=0 dl=""
+  INST_START_SOFT=1; inst_start || rc=$?; INST_START_SOFT=0
+  if [ "$rc" = 0 ]; then ok "the worker authenticated with the new proxy cluster key"; return 0; fi
+  prev=$(inst_state_get ROTATE_FROM)
+  if [ -z "$prev" ] || ! kit_as_worker "$SDM_HOME_DIR" test -f "$INST_SIDECAR_PREV"; then
+    kit_die $KIT_EXIT_FAIL "The worker did not come up with the new proxy cluster key." \
+"No copy of the previous sealed pair is available, so the new pair stays sealed and systemd keeps retrying it.
+The diagnosis above names the likely cause." \
+"Keep the previous key in the Admin UI.
+re-run this kit with a key pair that works (the previous one, or a corrected new one)"
+  fi
+  warn "restoring the previous sealed key pair and checking that the worker authenticates with it"
+  kit_as_worker "$SDM_HOME_DIR" cp -p -- "$INST_SIDECAR_PREV" "$SDM_SIDECAR.restore" &&
+    kit_as_worker "$SDM_HOME_DIR" mv -fT -- "$SDM_SIDECAR.restore" "$SDM_SIDECAR" &&
+    inst_sealed_keys && inst_sealed_has SDM_PROXY_CLUSTER_ACCESS_KEY && inst_sealed_has SDM_PROXY_CLUSTER_SECRET_KEY ||
+    inst_failed "Cannot restore the previous sealed key pair from $INST_SIDECAR_PREV. Re-run this kit with a working key pair."
+  inst_state_set KEY_FP "$prev" || inst_failed "Cannot record the restored key pair."
+  if [ "${INST_DELINEA:-no}" = yes ] && [ "${INST_KEEP_DELINEA:-0}" = 0 ]; then
+    dl=$'\n'"The restore also returned the sealed Delinea credentials to their state before this run; supply them again on the re-run."
+  fi
+  inst_mark_pending
+  INST_START_SOFT=1; rc=0; inst_start || rc=$?; INST_START_SOFT=0
+  if [ "$rc" = 0 ]; then
+    inst_rotation_finish
+    kit_die $KIT_EXIT_FAIL "Key rotation failed. This worker is back on its previous proxy cluster key and serving." \
+"The worker did not authenticate with the new key pair (diagnosis above), but it did with the restored previous pair,
+so the new pair is the problem: a typo, a key from another cluster or region, or a key already deleted.$dl" \
+"Keep the previous key in the Admin UI for now.
+check the new key under Admin UI > Networking > Proxy Clusters > this cluster, or create another one
+re-run this kit with the corrected key pair"
+  fi
+  kit_die $KIT_EXIT_FAIL "Key rotation failed and the worker is not running." \
+"Neither the new pair nor the restored previous pair brought the worker up, so the cause is probably not the key
+(see the diagnosis above: network, proxy, TLS or the control plane). The previous pair is sealed and systemd keeps
+retrying it; a copy stays in $INST_SIDECAR_PREV until a rotation succeeds.$dl" \
+"journalctl -u $SDM_UNIT -n 50 --no-pager
+fix the reported cause, then re-run this kit with the new key pair (it retries the rotation and can fall back again)"
+}
+
 inst_repair() {
   local f
   if [ "$INST_NEED_BINARY" = 1 ]; then inst_mark_pending; inst_place_binary; fi
@@ -1094,6 +1366,7 @@ inst_repair() {
     [ -e "$f" ] || continue
     [ "$(stat -c %U "$f")" = "$SDM_USER" ] || inst_failed "Unexpected ownership of $f. Review the file offline before repairing its ownership."
   done
+  [ "${INST_ROTATE_KEYS:-0}" = 0 ] || inst_rotate_keys
   if [ "${INST_PLAINTEXT_KEYS:-0}" = 1 ] && ! { inst_sealed_has SDM_PROXY_CLUSTER_ACCESS_KEY && inst_sealed_has SDM_PROXY_CLUSTER_SECRET_KEY; }; then
     inst_mark_pending
     inst_seal_pair
@@ -1121,9 +1394,16 @@ inst_repair() {
 # ============================================================================
 # STEP 9: env file
 # ============================================================================
+# inst_env_put KEY VALUE : set one worker setting, marking a restart only when it changes.
+inst_env_put() {
+  [ "$(inst_strip_quotes "$(kit_envfile_get "$SDM_SYSCONFIG" "$1")")" != "$2" ] || return 0
+  inst_mark_pending
+  kit_envfile_set "$SDM_SYSCONFIG" "$1" "$2" || inst_failed "Cannot write $1 to $SDM_SYSCONFIG."
+}
+
 inst_envfile() {
   kit_step 9 $INST_TOTAL "Worker environment file $SDM_SYSCONFIG"
-  local cur
+  local cur tmp=""
   [ -f "$SDM_SYSCONFIG" ] || kit_die $KIT_EXIT_FAIL "$SDM_SYSCONFIG is missing after install." "" "re-run this kit"
   if [ -n "${DELINEA_SERVER_URL:-}" ]; then
     cur=$(kit_envfile_get "$SDM_SYSCONFIG" DELINEA_SERVER_URL)
@@ -1132,6 +1412,24 @@ inst_envfile() {
       kit_envfile_set "$SDM_SYSCONFIG" DELINEA_SERVER_URL "$DELINEA_SERVER_URL" || inst_failed "Cannot write Delinea URL."
     fi
     ok "DELINEA_SERVER_URL=$DELINEA_SERVER_URL"
+  fi
+  if [ "${INST_WORKER_PROXY:-no}" = yes ]; then
+    inst_env_put HTTPS_PROXY "$INST_PROXY_URL"
+    [ -z "$INST_NO_PROXY" ] || inst_env_put NO_PROXY "$INST_NO_PROXY"
+    ok "HTTPS_PROXY=$(inst_proxy_display "$INST_PROXY_URL")${INST_NO_PROXY:+, NO_PROXY=$INST_NO_PROXY}"
+    [ -z "$(inst_proxy_userinfo "$INST_PROXY_URL")" ] ||
+      note "the proxy credentials are stored in plaintext in $SDM_SYSCONFIG (root only, mode 0600)"
+  fi
+  if [ -n "${INST_CA_STAGED:-}" ]; then
+    if [ "$(sha256sum < "$INST_CA_STAGED")" != "$({ sha256sum < "$INST_CA_FILE"; } 2>/dev/null)" ]; then
+      [ ! -L "$INST_CA_DIR" ] && install -d -m 0755 -o root -g root "$INST_CA_DIR" && kit_trusted_dir "$INST_CA_DIR" ||
+        inst_failed "Unsafe CA directory $INST_CA_DIR."
+      inst_mark_pending
+      tmp=$(mktemp "$INST_CA_DIR/.ca-bundle.XXXXXX") && cat -- "$INST_CA_STAGED" > "$tmp" && chmod 0644 "$tmp" &&
+        mv -fT -- "$tmp" "$INST_CA_FILE" || { rm -f -- "$tmp"; inst_failed "Cannot install $INST_CA_FILE."; }
+    fi
+    inst_env_put SSL_CERT_FILE "$INST_CA_FILE"
+    ok "SSL_CERT_FILE=$INST_CA_FILE (system CAs and $KIT_CA_BUNDLE)"
   fi
   if [ "$(stat -c %u:%a "$SDM_SYSCONFIG")" != 0:600 ]; then
     kit_envfile_set "$SDM_SYSCONFIG" SDM_LOG_OUTPUT stdout || inst_failed "Cannot secure the worker environment."
@@ -1230,7 +1528,7 @@ inst_start() {
     if [ "$st" = active ]; then
       warn "restarting $SDM_UNIT to apply changes (this worker's active sessions drop; clients reconnect via other workers)"
     fi
-    systemctl restart "$SDM_UNIT" </dev/null || inst_start_failed "$since" ""
+    systemctl restart "$SDM_UNIT" </dev/null || { inst_start_failed "$since" ""; return 1; }
   else
     info "checking readiness of the active $SDM_UNIT without restarting it"
   fi
@@ -1265,7 +1563,7 @@ inst_start() {
 }
 
 inst_start_failed() {
-  local since=$1 invocation=${2:-} j port why fix what="$SDM_UNIT did not come up."
+  local since=$1 invocation=${2:-} j l port why fix what="$SDM_UNIT did not come up."
   port=$(inst_bind_port "$INST_BIND")
   info "Use journalctl locally to inspect detailed worker errors."
   if [ -n "$since" ]; then
@@ -1289,11 +1587,15 @@ stop it, or re-run with export SDM_BIND_ADDRESS=:8444"
           $j == *"invalid credentials"* || $j == *"invalid access key"* || $j == *"authentication failed"* ]]; then
     why="The control plane rejected the proxy cluster keys (wrong key, deleted key, or another region)."
     fix="Admin UI > Networking > Proxy Clusters > your cluster: create a new key pair
-re-run this kit with the new keys (it re-installs when the keys change)"
-  elif [[ $j == *"no such host"* || $j == *"i/o timeout"* || $j == *"connection refused"* || $j == *"dial tcp"* || $j == *"x509"* || $j == *"tls:"* || $j == *"deadline exceeded"* ]]; then
+re-run this kit with a working key pair (a changed pair is resealed and verified as a key rotation)"
+  elif [[ $j == *"x509"* || $j == *"certificate signed by unknown authority"* ]]; then
+    why="The worker does not trust the TLS certificate it was shown, usually a TLS-inspecting proxy's own CA."
+    fix="re-run this kit with export KIT_CA_BUNDLE=/path/to/proxy-ca.pem (it sets SSL_CERT_FILE for the worker)
+curl -sv https://$SDM_APP_DOMAIN/ -o /dev/null     # shows the issuer the host sees"
+  elif [[ $j == *"no such host"* || $j == *"i/o timeout"* || $j == *"connection refused"* || $j == *"dial tcp"* || $j == *"tls:"* || $j == *"deadline exceeded"* ]]; then
     why="The worker cannot reach the control plane at $SDM_APP_DOMAIN (DNS, firewall, proxy or TLS inspection)."
     fix="curl -sv https://$SDM_APP_DOMAIN/ -o /dev/null
-allow outbound 443 to $SDM_APP_DOMAIN; for a proxy add HTTPS_PROXY=... to $SDM_SYSCONFIG and systemctl restart $SDM_UNIT"
+allow outbound 443 to $SDM_APP_DOMAIN, or re-run this kit with HTTPS_PROXY exported so it configures the worker's proxy"
   elif [[ $j == *"secretenv: read source"* || $j == *"secretenv: decrypt"* || $j == *"secretenv: parse"* ]]; then
     why="The worker could not read its sealed secrets file."
     fix="runuser -u sdm -- env SDM_HOME=$SDM_HOME_DIR $SDM_BIN nodesecrets list
@@ -1302,6 +1604,12 @@ ls -l $SDM_SIDECAR      # must be owned by $SDM_USER"
     why="The current worker invocation did not provide both startup messages within ${KIT_START_TIMEOUT:-90}s. Inspect the local journal."
     fix="journalctl -u $SDM_UNIT -f
 run this kit again and choose 2 (debug) for verbose logs"
+  fi
+  # A key rotation reports the cause and decides what to do next itself.
+  if [ "${INST_START_SOFT:-0}" = 1 ]; then
+    fail "$what"
+    while IFS= read -r l; do note "$l"; done <<<"$why"
+    return 1
   fi
   kit_die $KIT_EXIT_FAIL "$what" "$why" "$fix"
 }
@@ -1319,6 +1627,11 @@ inst_verify_scrub() {
     fi
     if [ -n "${KIT_LOG_FILE:-}" ] && inst_file_contains "$KIT_LOG_FILE" "${!v}"; then fail "$v value found in the transcript $KIT_LOG_FILE"; leaked=1; fi
   done
+  v=$(inst_proxy_userinfo "${INST_PROXY_URL:-}")
+  if [ -n "$v" ] && [ -n "${KIT_LOG_FILE:-}" ] && inst_file_contains "$KIT_LOG_FILE" "$v"; then
+    fail "the proxy credentials were found in the transcript $KIT_LOG_FILE"; leaked=1
+  fi
+  v=""
   [ $leaked = 0 ] && ok "no secret values in $SDM_SYSCONFIG${KIT_LOG_FILE:+ or the transcript}"
   info "secret variables are wiped from this shell when the kit exits"
   [ "$leaked" = 0 ]
@@ -1329,7 +1642,7 @@ inst_verify_scrub() {
 # ============================================================================
 inst_final() {
   kit_step 13 $INST_TOTAL "Summary"
-  local port ver st en sealed fw=""
+  local port ver st en sealed fw="" proxy ca
   port=$(inst_bind_port "$INST_BIND")
   ver=$(inst_installed_version); st=$(kit_unit_prop "$SDM_UNIT" ActiveState); en=$(systemctl is-enabled "$SDM_UNIT" 2>/dev/null </dev/null)
   inst_sealed_keys >/dev/null 2>&1; sealed=$(kit_trim "${INST_SEALED_KEYS:-}")
@@ -1347,6 +1660,12 @@ inst_final() {
   printf '%s|%s %-20s %s\n' "$C_ACC" "$C_RST" "unit" "$SDM_UNIT: $st, ${en:-?}"
   printf '%s|%s %-20s %s\n' "$C_ACC" "$C_RST" "region / bind" "$SDM_APP_DOMAIN / $INST_BIND"
   printf '%s|%s %-20s %s\n' "$C_ACC" "$C_RST" "sealed keys" "${sealed:-none}"
+  [ "${INST_ROTATE_KEYS:-0}" = 0 ] ||
+    printf '%s|%s %-20s %s\n' "$C_ACC" "$C_RST" "cluster key" "rotated; delete the old key once every worker in the cluster uses the new one"
+  proxy=$(inst_strip_quotes "$(kit_envfile_get "$SDM_SYSCONFIG" HTTPS_PROXY)")
+  [ -z "$proxy" ] || printf '%s|%s %-20s %s\n' "$C_ACC" "$C_RST" "egress proxy" "$(inst_proxy_display "$proxy")"
+  ca=$(inst_strip_quotes "$(kit_envfile_get "$SDM_SYSCONFIG" SSL_CERT_FILE)")
+  [ -z "$ca" ] || printf '%s|%s %-20s %s\n' "$C_ACC" "$C_RST" "SSL_CERT_FILE" "$ca"
   [ -n "${INST_BACKUP_PATH:-}" ] && printf '%s|%s %-20s %s\n' "$C_ACC" "$C_RST" "backup" "$INST_BACKUP_PATH"
   printf '%s|%s %-20s %s\n' "$C_ACC" "$C_RST" "logs" "journalctl -u $SDM_UNIT -f"
   printf '%s|%s %-20s %s\n' "$C_ACC" "$C_RST" "verify" "run this kit again and choose 3 to verify"
@@ -1362,7 +1681,7 @@ inst_final() {
 # mode_install
 # ============================================================================
 mode_install() {
-  INST_DO_INSTALL=0; INST_NEED_RESTART=0; INST_TMP=""; INST_NEW_BIN=""; INST_BACKUP_PATH=""
+  INST_DO_INSTALL=0; INST_NEED_RESTART=0; INST_TMP=""; INST_NEW_BIN=""; INST_BACKUP_PATH=""; INST_CA_STAGED=""; INST_ROTATE_KEYS=0
   kit_log_init install
   kit_banner "New install - install or repair a proxy cluster worker"
   inst_preflight
@@ -1377,11 +1696,12 @@ mode_install() {
     kit_trusted_file "$SDM_SYSCONFIG" || inst_failed "Review ownership and permissions on the existing worker environment before installation."
   fi
   inst_collect
+  inst_ca_stage
   inst_deps
   inst_reach
   inst_report_and_decide
   if { [ "${INST_OURS:-0}" = 1 ] || [ "$INST_CLASS" = NONE ]; } &&
-     { [ "$INST_DO_INSTALL" = 1 ] || [ "${INST_ROTATE_DELINEA:-no}" = yes ] || { [ "$INST_DELINEA" = yes ] && [ "$INST_KEEP_DELINEA" = 0 ]; }; } &&
+     { [ "$INST_DO_INSTALL" = 1 ] || [ "${INST_ROTATE_KEYS:-0}" = 1 ] || [ "${INST_ROTATE_DELINEA:-no}" = yes ] || { [ "$INST_DELINEA" = yes ] && [ "$INST_KEEP_DELINEA" = 0 ]; }; } &&
      [ -n "$(inst_strip_quotes "$(kit_envfile_get "$SDM_SYSCONFIG" SDM_SECRETS_FILE)")" ]; then
     inst_failed "SDM_SECRETS_FILE selects an external credential source. Update credentials there, or remove the setting to provision sealed credentials with the kit."
   fi
@@ -1409,7 +1729,8 @@ mode_install() {
     kit_envfile_has "$SDM_SYSCONFIG" "$k" && inst_failed "Plaintext $k remains in the worker environment file."
   done
   inst_replacement_validate_worker
-  inst_start
+  if [ "${INST_ROTATE_KEYS:-0}" = 1 ]; then inst_rotation_activate; else inst_start; fi
+  inst_rotation_finish
   inst_verify_scrub || inst_failed "A plaintext credential remains after installation."
   inst_replacement_commit
   inst_final
