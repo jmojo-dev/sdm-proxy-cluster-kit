@@ -63,7 +63,7 @@ DELINEA_PASSWORD="SEEDdelineaPASS with spaces"
 HTTPS_PROXY=http://proxyuser:SEEDproxyPASS@proxy.example:3128
 EOF
 chmod 600 /etc/sysconfig/sdm-worker
-mkdir -p -m 0700 /var/log/sdm-proxy-cluster-kit
+install -d -m 0700 /var/log/sdm-proxy-cluster-kit
 cat > /var/log/sdm-proxy-cluster-kit/debug-20250101-000000.abc123.log <<'EOF'
 level=debug msg="credential field" password=SEEDlogPASS
 level=debug msg="request" header="Authorization: Bearer SEEDbearerTOKEN"
