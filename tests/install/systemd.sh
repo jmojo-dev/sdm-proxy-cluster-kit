@@ -113,7 +113,7 @@ t "worker retains custom CA path" "$(setting SSL_CERT_FILE)" "/etc/site certs.pe
 t "worker retains memory limit" "$(setting GOMEMLIMIT)" 240MiB
 t "worker retains multiline quoted value" "$(setting CUSTOM_VALUE)" $'first line\nSDM_HOME=inside a quoted value\nlast line'
 t "worker retains continuation" "$(setting CUSTOM_CONTINUED)" 'joinSDM_BIND_ADDRESS=literal'
-t "worker receives expected core settings" "$(setting SDM_HOME) / $(setting SDM_BIND_ADDRESS)" "$SDM_HOME_DIR / :8443"
+t "worker receives expected core settings" "$(setting SDM_HOME) / $(setting SDM_BIND_ADDRESS)" "$SDM_HOME_DIR / :443"
 t "duplicate managed key is removed" "$(grep -c '^SDM_LOG_OUTPUT=' "$SDM_SYSCONFIG")" 1
 t "rotated environment remains protected" "$(stat -c '%u:%a' "$SDM_SYSCONFIG")" 0:600
 t "rotated cluster key absent from environment" "$(setting SDM_PROXY_CLUSTER_SECRET_KEY)" ""
@@ -155,9 +155,13 @@ inst_analyze
 t "ours healthy" "$INST_CLASS" OURS-HEALTHY
 SDM_PROXY_CLUSTER_SECRET_KEY='rotated'; inst_analyze
 t "key change -> repair class" "$INST_CLASS" OURS-NEEDS-REPAIR
-has "key change -> reinstall" "${INST_REINSTALL[*]}" "differ from the installed"
+t "key change alone -> rotation, no re-install" "$INST_ROTATE_KEYS/${#INST_REINSTALL[@]}" "1/0"
+has "key change -> rotation repair" "${INST_REPAIRS[*]}" "key rotation"
+SDM_APP_DOMAIN=app.eu.strongdm.com; inst_analyze
+t "key and region change -> re-install, not rotation" "$INST_ROTATE_KEYS" 0
+has "key and region change -> re-install reseals" "${INST_REINSTALL[*]}" "differ from the installed"
 SDM_PROXY_CLUSTER_SECRET_KEY='sec-ZZZ/999+='
-SDM_APP_DOMAIN=app.eu.strongdm.com; inst_analyze; has "region change -> reinstall" "${INST_REINSTALL[*]}" "region changes"
+inst_analyze; has "region change -> reinstall" "${INST_REINSTALL[*]}" "region changes"
 SDM_APP_DOMAIN=app.strongdm.com
 mv "$INST_STATE_FILE" /tmp/state.bak; inst_analyze; t "no fp -> keys unknown" "$INST_KEYS_UNKNOWN/$INST_CLASS" "1/OURS-HEALTHY"; mv /tmp/state.bak "$INST_STATE_FILE"
 systemctl stop sdm-worker; inst_analyze

@@ -6,6 +6,7 @@
 #   tests/run.sh -i ubuntu:22.04 -i centos:7
 #   tests/run.sh -t build/paste -t lint   tests whose "<dir>/<name>" contains a pattern
 #   tests/run.sh --no-build --no-cache --platform linux/amd64
+#   tests/run.sh --list-images            print the default images (CI matrix)
 #
 # Each test runs as:  docker run --rm -v <repo>:/kit:ro <image> bash /kit/tests/<dir>/<test>.sh
 # Exit 0 = PASS, 77 = SKIP, other = FAIL. Logs: tests/.work/logs/<image>/<dir>-<test>.log
@@ -30,6 +31,7 @@ while [ $# -gt 0 ]; do
     --no-cache) CACHE=0; shift;;
     --platform) PLATFORM=$2; shift 2;;
     -v|--verbose) VERBOSE=1; shift;;
+    --list-images) printf '%s\n' $DEFAULT_IMAGES; exit 0;;
     -h|--help) usage; exit 0;;
     *) echo "unknown option: $1" >&2; usage >&2; exit 2;;
   esac
@@ -69,9 +71,12 @@ prep_hash() {
 # warm_image IMAGE -> prints the image to run tests in
 warm_image() {
   local img=$1 tag name
-  # shellcheck disable=SC2086
-  docker image inspect "$img" >/dev/null 2>&1 || docker pull -q $PLAT_ARGS "$img" >/dev/null 2>&1 \
-    || { echo "tests/run.sh: cannot pull $img" >&2; return 1; }
+  # With --platform, always pull: a local copy built for another architecture
+  # satisfies the inspect, so the requested variant might never be fetched.
+  if [ -n "$PLATFORM" ] || ! docker image inspect "$img" >/dev/null 2>&1; then
+    # shellcheck disable=SC2086
+    docker pull -q $PLAT_ARGS "$img" >/dev/null 2>&1 || { echo "tests/run.sh: cannot pull $img" >&2; return 1; }
+  fi
   if [ "$CACHE" = 0 ]; then echo "$img"; return 0; fi
   tag="sdmkit-test:$(slug "$img")-$(prep_hash)${PLATFORM:+-$(slug "$PLATFORM")}"
   if docker image inspect "$tag" >/dev/null 2>&1; then echo "$tag"; return 0; fi
@@ -90,6 +95,8 @@ warm_image() {
 }
 
 if [[ " $TESTS " == *" check/"* ]]; then
+  command -v go >/dev/null 2>&1 \
+    || { echo "tests/run.sh: Go is required to build the check fixture tests/check/lib/tlsproxy.go" >&2; exit 2; }
   mkdir -p "$ROOT/tests/.work/bin"
   for arch in amd64 arm64; do
     CGO_ENABLED=0 GOOS=linux GOARCH=$arch go build -o "$ROOT/tests/.work/bin/tlsproxy-$arch" "$ROOT/tests/check/lib/tlsproxy.go" || exit 1

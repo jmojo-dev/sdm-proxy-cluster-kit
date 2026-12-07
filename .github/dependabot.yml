@@ -1,0 +1,17 @@
+# Weekly updates for the SHA-pinned actions in .github/workflows/.
+# Dependabot rewrites the commit SHA and its "# vX.Y.Z" comment together.
+# It does not update the digest-pinned docker:// actionlint image in ci.yml.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    # Wait a week after a release before proposing it, so a compromised or
+    # broken release has time to be noticed and pulled.
+    cooldown:
+      default-days: 7
+    groups:
+      github-actions:
+        patterns:
+          - "*"

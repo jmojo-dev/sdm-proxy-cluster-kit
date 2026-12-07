@@ -14,10 +14,24 @@ Installation records pending work before changing the worker. A retry resumes pr
 
 Foreign replacement keeps the original files in root-only directories on their own filesystems during the switch and records service activity and enablement links. If the candidate fails, rollback restores those files and services. The next install completes recovery after an interruption. Once the candidate passes readiness and credential checks, the installer commits its replacement history and removes the temporary copies.
 
+Egress through an HTTPS proxy is written to the worker's environment file only after the operator agrees. Proxy credentials are never printed and stay in that root-only file, because the worker reads proxy settings only from its environment. A proxy CA joins the system CAs in a kit-owned bundle for the worker; the host trust store is left alone.
+
+A changed cluster key is a rotation, not a re-install. The previous sealed file is kept until the new key authenticates. If it doesn't, the previous file is restored and verified again, and an interrupted rotation completes on the next run.
+
 ## Diagnostics
 
 Check mode inspects the worker and reports likely fixes. Live vault authentication requires an explicit choice and an independently supplied HTTPS destination. Temporary debug uses a runtime unit override and an independent systemd timer to restore the previous configuration after interruption. Debug restarts can interrupt sessions. The journal and kit transcripts may contain sensitive operational information.
 
+The Advertised Address test resolves and connects the way a client would, but runs from inside the network, so it reports a pass as necessary rather than sufficient. JSON output carries one document on stdout and keeps the human report on stderr, with the same exit codes as text output.
+
+The support bundle never reads the sealed secrets file or the worker identity. It redacts the environment file as it collects it, then makes a second pass over every collected file for secret-looking values, bearer tokens and URL credentials.
+
+## Removal
+
+Removal acts only on an install the kit recorded, behind a typed confirmation or an explicit variable. It keeps the kit, its logs and backups unless the operator asks to purge them, and never touches backups or other StrongDM services. Rerunning it finishes an interrupted removal.
+
 ## Delivery
 
 Build the standalone script, bootstrap and paste payload from the same source. Verify the artifact against its immutable release attestation or an independently trusted digest before use. Embedded checksums protect transfers and pasted content against corruption.
+
+The build is byte-reproducible, so CI can require that committed artifacts match a rebuild of the committed source; that is what ties the digest printed in the README to the released installer. Releases come only from a tag that matches the version, after CI passes and a maintainer approves the release environment. The workflow attests build provenance, publishes an immutable release, and verifies what it published.

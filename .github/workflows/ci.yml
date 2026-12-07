@@ -1,0 +1,215 @@
+# CI: build, lint and test every push and pull request.
+# release.yml calls this workflow too (workflow_call), so a release runs the same gates.
+#
+# Third-party actions are pinned to full commit SHAs; Dependabot (.github/dependabot.yml)
+# proposes updates. The actionlint image is pinned by digest and is updated by hand.
+name: CI
+
+on:
+  push:
+    branches: ["**"] # tag pushes are handled by release.yml, which calls this workflow
+  pull_request:
+  workflow_dispatch:
+  workflow_call:
+
+permissions:
+  contents: read
+
+concurrency:
+  # The literal prefix keeps this group distinct from the caller's when release.yml calls us.
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  build:
+    name: Build and check committed artifacts
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Show the build toolchain
+        run: |
+          bash --version | head -n 1
+          gzip --version | head -n 1
+
+      - name: Build
+        run: tools/build.sh
+
+      # The README pins the SHA-256 of dist/install.sh, and releases publish the committed
+      # dist/ files. Both are only trustworthy if they are exactly what this source builds.
+      - name: Require committed dist/ and README.md to match the build
+        run: |
+          if [ -n "$(git status --porcelain --untracked-files=all -- dist README.md)" ]; then
+            echo "::error title=Stale build artifacts::dist/ or README.md differs from a fresh build of this commit. Run tools/build.sh (needs GNU gzip) and commit the result."
+            git status --short --untracked-files=all -- dist README.md
+            git diff --stat -- dist README.md
+            git diff -- dist/SHA256SUMS
+            exit 1
+          fi
+          echo "dist/ and README.md match a fresh build:"
+          cat dist/SHA256SUMS
+
+      - name: Upload the verified artifacts
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: kit-dist
+          path: |
+            dist/install.sh
+            dist/sdm-proxy-cluster-kit.sh
+            dist/paste-me.txt
+            dist/SHA256SUMS
+          if-no-files-found: error
+          retention-days: 14
+
+  lint:
+    name: Lint scripts and workflows
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Build
+        run: tools/build.sh
+
+      # shellcheck is preinstalled on GitHub's Ubuntu 24.04 runner image.
+      # SC2034 (unused variable) is excluded as in tools/build.sh: the kit's library
+      # constants and the tests' eval'd variables trip it.
+      - name: shellcheck
+        run: |
+          shellcheck --version
+          shellcheck -s bash -S warning -e SC2034 dist/sdm-proxy-cluster-kit.sh
+          shellcheck -s bash -S warning dist/install.sh
+          shellcheck -s sh -S warning dist/paste-me.txt
+          git ls-files -z -- '*.sh' '*.bash' ':!:src' ':!:dist' | xargs -0 shellcheck -S warning -e SC2034
+
+      - name: actionlint
+        uses: docker://rhysd/actionlint:1.7.12@sha256:b1934ee5f1c509618f2508e6eb47ee0d3520686341fec936f3b79331f9315667
+        with:
+          args: -color
+
+  images:
+    name: List test images
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      images: ${{ steps.list.outputs.images }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # tests/run.sh's DEFAULT_IMAGES is the single source of truth for the matrix.
+      - name: Read DEFAULT_IMAGES from tests/run.sh
+        id: list
+        run: |
+          images=$(tests/run.sh --list-images | jq -Rnc '[inputs | select(length > 0)]')
+          echo "Images: $images"
+          echo "images=$images" >> "$GITHUB_OUTPUT"
+
+  tests:
+    name: Container tests (${{ matrix.image }}, ${{ matrix.arch }})
+    needs: images
+    runs-on: ${{ matrix.arch == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        image: ${{ fromJSON(needs.images.outputs.images) }}
+        arch: [amd64, arm64]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # Go builds the check-mode TLS fixture (tests/check/lib/tlsproxy.go).
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: "1.27.x"
+          cache: false
+
+      - name: Run tests/run.sh
+        env:
+          IMAGE: ${{ matrix.image }}
+        run: tests/run.sh -i "$IMAGE"
+
+      - name: Name the log artifact
+        id: logs
+        if: failure()
+        env:
+          IMAGE: ${{ matrix.image }}
+          ARCH: ${{ matrix.arch }}
+        run: echo "name=test-logs-$(printf '%s' "$IMAGE" | tr -c 'A-Za-z0-9.' '-')-$ARCH" >> "$GITHUB_OUTPUT"
+
+      - name: Upload test logs
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ steps.logs.outputs.name }}
+          path: tests/.work/logs
+          include-hidden-files: true
+          if-no-files-found: ignore
+          retention-days: 14
+
+  systemd:
+    name: systemd lifecycle tests (${{ matrix.arch }})
+    runs-on: ${{ matrix.arch == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [amd64, arm64]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # Only needed if a check-mode systemd test exists; run-systemd.sh builds the fixture then.
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: "1.27.x"
+          cache: false
+
+      - name: Show the cgroup setup
+        run: |
+          echo "cgroup filesystem: $(stat -fc %T /sys/fs/cgroup)"
+          docker info --format 'Docker {{.ServerVersion}}, cgroup v{{.CgroupVersion}}, driver {{.CgroupDriver}}'
+
+      - name: Build
+        run: tools/build.sh
+
+      - name: Run tests/run-systemd.sh
+        run: tests/run-systemd.sh
+
+      - name: Upload test logs
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: systemd-logs-${{ matrix.arch }}
+          path: tests/.work/logs
+          include-hidden-files: true
+          if-no-files-found: ignore
+          retention-days: 14
+
+  # One stable check name for branch protection, whatever the matrix grows to.
+  ci-ok:
+    name: CI result
+    needs: [build, lint, tests, systemd]
+    if: always()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Require every job to pass
+        env:
+          RESULTS: ${{ toJSON(needs) }}
+        run: |
+          echo "$RESULTS" | jq -r 'to_entries[] | "\(.key): \(.value.result)"'
+          echo "$RESULTS" | jq -e 'all(.[]; .result == "success")' > /dev/null

@@ -116,7 +116,10 @@ chk "revert visible on screen" 'grep -q "sees SDM_VERBOSE=false after removing t
 chk "file restored exactly" '[ "$(cat $E)" = "$before" ]'
 chk "process false" '[ "$(mainpid_env)" = SDM_VERBOSE=false ]'
 transcript=$(sed -n 's/^  full transcript: //p' /tmp/o3 | tr -d '\r' | tail -1)
-chk "transcript has revert" '[ -f "$transcript" ] && grep -qF "sees SDM_VERBOSE=false after removing the override" "$transcript"'
+chk "summary gives transcript path" '[ -n "$transcript" ]'
+if [ -n "$transcript" ]; then
+  chk "transcript has revert" 'grep -qF "sees SDM_VERBOSE=false after removing the override" "$transcript"'
+fi
 tail -14 /tmp/o3
 
 echo "== 4: KIT_DEBUG_KEEP=1 leaves it on"

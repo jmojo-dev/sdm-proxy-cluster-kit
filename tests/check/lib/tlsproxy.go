@@ -40,7 +40,8 @@ func testCertificate() (tls.Certificate, []byte, error) {
 	server := &x509.Certificate{
 		SerialNumber: big.NewInt(2), Subject: pkix.Name{CommonName: "localhost"},
 		NotBefore: ca.NotBefore, NotAfter: ca.NotAfter, BasicConstraintsValid: true,
-		IPAddresses: []net.IP{net.IPv4(127, 0, 0, 1)}, KeyUsage: x509.KeyUsageDigitalSignature,
+		IPAddresses: []net.IP{net.IPv4(127, 0, 0, 1)}, DNSNames: []string{"localhost", "app.ck.test"},
+		KeyUsage:    x509.KeyUsageDigitalSignature,
 		ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
 	}
 	der, err := x509.CreateCertificate(rand.Reader, server, ca, &key.PublicKey, caKey)
@@ -75,6 +76,10 @@ func main() {
 		}
 		w.Write([]byte(`[{"isDefault":true,"isActive":true,"connection":{"url":"https://127.0.0.1:9443/SecretServer"}}]`))
 	})
+	// Control-plane release lookup, for a worker with SDM_APP_DOMAIN=app.ck.test.
+	routes.HandleFunc("/releases/upgrade", func(w http.ResponseWriter, r *http.Request) {
+		w.Write([]byte(`{"version":"100.0.0"}`))
+	})
 	routes.HandleFunc("/redirect-test/api/v1/healthcheck", func(w http.ResponseWriter, r *http.Request) {
 		w.Write([]byte(`{"healthy":true}`))
 	})
@@ -86,9 +91,17 @@ func main() {
 		log.Fatal(err)
 	}
 	defer listener.Close()
+	// A second listener on every interface, port 443: stands in for a worker
+	// (or the load balancer in front of it) behind an Advertised Address.
+	public, err := tls.Listen("tcp", ":443", &tls.Config{Certificates: []tls.Certificate{cert}, MinVersion: tls.VersionTLS12})
+	if err != nil {
+		log.Fatal(err)
+	}
+	defer public.Close()
 	if err := os.WriteFile("/etc/ck-test-ca.pem", ca, 0600); err != nil {
 		log.Fatal(err)
 	}
 	server := &http.Server{Handler: routes, ReadHeaderTimeout: 5 * time.Second}
+	go func() { log.Fatal(server.Serve(public)) }()
 	log.Fatal(server.Serve(listener))
 }

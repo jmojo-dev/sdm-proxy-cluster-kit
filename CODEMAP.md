@@ -2,14 +2,17 @@
 
 | Path | Responsibility |
 | --- | --- |
-| `src/main.sh` | Selects install, debug or check. Each mode opens its own transcript. |
+| `src/main.sh` | Selects install, debug, check, bundle or uninstall. Each mode opens its own transcript. `check --json` sets `KIT_OUTPUT=json`. |
 | `src/lib/common.sh` | Defines the installation layout, interactive input, private directories, service-user execution, environment file operations and HTTPS requests. |
-| `src/modes/install.sh` | Collects settings, inspects existing workers, downloads the verified archive, backs up foreign installations, provisions sealed credentials and manages the worker unit. |
+| `src/modes/install.sh` | Collects settings (including how clients reach the worker, the egress proxy and its CA), inspects existing workers, downloads the verified archive, backs up foreign installations, provisions sealed credentials, rotates the cluster key with a restore path, and manages the worker unit. |
 | `src/modes/debug.sh` | Enables verbose logging, follows the journal, and schedules restoration through systemd for temporary sessions. |
-| `src/modes/check.sh` | Inspects the worker layout and connectivity. An explicitly enabled Delinea test authenticates against an operator-supplied HTTPS endpoint. |
-| `tools/build.sh` | Assembles the shared library, alphabetically ordered modes and dispatcher, validates the embedded copies and emits the checksum manifest. |
+| `src/modes/check.sh` | Inspects the worker layout, connectivity, auto-update setting and the Advertised Address. Emits one JSON report with `--json`. An explicitly enabled Delinea test authenticates against an operator-supplied HTTPS endpoint. |
+| `src/modes/bundle.sh` | Collects a redacted support bundle: a check report, journal, unit, environment file, versions and kit logs. |
+| `src/modes/uninstall.sh` | Removes a worker the kit installed, refusing foreign installs. |
+| `tools/build.sh` | Assembles the shared library, alphabetically ordered modes and dispatcher, validates the embedded copies and emits the checksum manifest. Output is byte-reproducible (needs GNU gzip). |
 | `tools/templates/` | Source templates for the bootstrap, paste payload and generated README. |
-| `tests/build/`, `tests/check/`, `tests/debug/`, `tests/install/` | Container and systemd tests. The check fixture serves a local test vault over TLS. |
+| `tests/<mode>/` | Container and systemd tests per mode, plus `tests/build/`. The check fixture serves a local test vault and a stand-in worker over TLS. |
+| `.github/workflows/` | `ci.yml` checks that committed artifacts match a rebuild, lints, and runs every test on amd64 and arm64. `release.yml` publishes a tag after CI, provenance and an environment approval. |
 
 The README lists the current entry points, environment variables and verification procedure. Edit the source and templates, then run `tools/build.sh` to regenerate the artifacts.
 

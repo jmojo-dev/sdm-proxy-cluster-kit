@@ -1,0 +1,194 @@
+# Release: on a pushed tag vX.Y.Z, prove the tag, run all of CI, attest provenance,
+# then publish the committed dist/ files as an immutable GitHub release.
+#
+#   preflight -> ci (ci.yml: rebuild must equal committed dist/, lint, tests, systemd)
+#             -> provenance (SLSA build provenance for the four assets)
+#             -> publish (draft, upload assets, publish; environment "release")
+#             -> verify (download what was published and verify both attestations)
+#
+# The repository has immutable releases enabled: publishing locks the tag and the
+# assets, and GitHub signs a release attestation that `gh release verify-asset`
+# checks. Assets cannot be added after publishing, so they are uploaded to a draft.
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions: {}
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  preflight:
+    name: Check the tag
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Tag equals v$(cat VERSION) and is on the default branch
+        env:
+          TAG: ${{ github.ref_name }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          version=$(tr -d ' \r\n' < VERSION)
+          if [[ ! $TAG =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::Tag $TAG is not vMAJOR.MINOR.PATCH."; exit 1
+          fi
+          if [ "$TAG" != "v$version" ]; then
+            echo "::error::Tag $TAG does not match VERSION ($version)."; exit 1
+          fi
+          if ! git merge-base --is-ancestor "$GITHUB_SHA" "origin/$DEFAULT_BRANCH"; then
+            echo "::error::$TAG ($GITHUB_SHA) is not on $DEFAULT_BRANCH."; exit 1
+          fi
+          if [ ! -f "tests/results/$version.md" ]; then
+            echo "::warning::tests/results/$version.md is missing, so the README's test-results link will be broken."
+          fi
+          echo "Releasing $TAG from $GITHUB_SHA"
+
+  ci:
+    name: CI
+    needs: preflight
+    permissions:
+      contents: read
+    uses: ./.github/workflows/ci.yml
+
+  provenance:
+    name: Attest build provenance
+    needs: ci
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      id-token: write # Sigstore signing certificate
+      attestations: write # store the attestation
+    steps:
+      # The bytes CI rebuilt and proved identical to the committed dist/.
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: kit-dist
+          path: assets
+
+      - name: Check the manifest
+        working-directory: assets
+        run: sha256sum -c SHA256SUMS
+
+      - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: |
+            assets/install.sh
+            assets/sdm-proxy-cluster-kit.sh
+            assets/paste-me.txt
+            assets/SHA256SUMS
+
+  publish:
+    name: Publish the release
+    needs: provenance
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    environment:
+      name: release
+      url: ${{ github.server_url }}/${{ github.repository }}/releases/tag/${{ github.ref_name }}
+    permissions:
+      contents: write # create the release and upload its assets
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      TAG: ${{ github.ref_name }}
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: kit-dist
+          path: assets
+
+      - name: Check the manifest
+        working-directory: assets
+        run: sha256sum -c SHA256SUMS
+
+      - name: Write the release notes
+        env:
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          {
+            echo "StrongDM Proxy Cluster Kit ${TAG#v}, built from \`$GITHUB_SHA\` by [this workflow run]($RUN_URL)."
+            echo
+            echo "### Verify before running"
+            echo
+            echo '```sh'
+            echo "gh release verify-asset $TAG ./install.sh --repo $GH_REPO"
+            echo "gh attestation verify ./install.sh --repo $GH_REPO --signer-workflow $GH_REPO/.github/workflows/release.yml"
+            echo '```'
+            echo
+            echo "### SHA-256"
+            echo
+            echo '```'
+            (cd assets && sha256sum install.sh sdm-proxy-cluster-kit.sh paste-me.txt SHA256SUMS)
+            echo '```'
+          } > notes.md
+          cat notes.md
+
+      # A re-run after a failure finds the draft from the first attempt and reuses it.
+      # A published release is immutable and is never touched.
+      - name: Create a draft release with the assets
+        run: |
+          if draft=$(gh release view "$TAG" --json isDraft --jq .isDraft 2>/dev/null); then
+            if [ "$draft" != true ]; then
+              echo "::error::Release $TAG is already published. Immutable releases cannot be changed; release a new version."
+              exit 1
+            fi
+            gh release upload "$TAG" assets/install.sh assets/sdm-proxy-cluster-kit.sh assets/paste-me.txt assets/SHA256SUMS --clobber
+            gh release edit "$TAG" --notes-file notes.md
+          else
+            gh release create "$TAG" --draft --verify-tag --title "$TAG" --notes-file notes.md \
+              assets/install.sh assets/sdm-proxy-cluster-kit.sh assets/paste-me.txt assets/SHA256SUMS
+          fi
+
+      - name: Publish
+        run: gh release edit "$TAG" --draft=false
+
+  verify:
+    name: Verify the published release
+    needs: publish
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      attestations: read # gh release verify and gh attestation verify
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      TAG: ${{ github.ref_name }}
+    steps:
+      - name: Download the published assets
+        run: gh release download "$TAG" --dir published
+
+      - name: Check the manifest
+        working-directory: published
+        run: sha256sum -c SHA256SUMS
+
+      - name: Release is immutable
+        run: |
+          immutable=$(gh api "repos/$GH_REPO/releases/tags/$TAG" --jq .immutable)
+          echo "immutable: $immutable"
+          [ "$immutable" = true ] || { echo "::error::Release $TAG is not immutable. Enable immutable releases in the repository settings."; exit 1; }
+
+      - name: Verify the release attestation and build provenance
+        run: |
+          gh release verify "$TAG"
+          for f in install.sh sdm-proxy-cluster-kit.sh paste-me.txt SHA256SUMS; do
+            gh release verify-asset "$TAG" "published/$f"
+            gh attestation verify "published/$f" --repo "$GH_REPO" \
+              --signer-workflow "$GH_REPO/.github/workflows/release.yml" \
+              --source-ref "$GITHUB_REF" --deny-self-hosted-runners
+          done
