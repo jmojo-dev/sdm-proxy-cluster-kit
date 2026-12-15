@@ -34,7 +34,20 @@ case "$1" in
     esac;;
   worker)
     case "${FAKE_MODE:-ok}" in
-      ok) echo 'level=info msg="Starting strongDM worker"'; sleep 2
+      ok) if [ -n "${SDM_ORCHESTRATOR_PROBES:-}" ]; then    # like sdm: GET /liveness answers 200 from process start
+            python3 -c 'import sys
+try:
+    import http.server as h
+except ImportError:
+    import BaseHTTPServer as h
+class H(h.BaseHTTPRequestHandler):
+    def do_GET(s):
+        s.send_response(200 if s.path == "/liveness" else 404); s.end_headers()
+    def log_message(s, *a):
+        pass
+h.HTTPServer(("0.0.0.0", int(sys.argv[1])), H).serve_forever()' "${SDM_ORCHESTRATOR_PROBES##*:}" &
+          fi
+          echo 'level=info msg="Starting strongDM worker"'; sleep 2
           echo 'level=info msg="[cli.Worker] running proxy worker" workerID=w-1'; sleep 1
           echo 'level=info msg="initial authsync complete"'; exec sleep 100000;;
       auth) echo 'level=info msg="secretenv: using sealed sidecar secret source (default)"'
@@ -70,6 +83,25 @@ t "fresh service runs as worker" "$(kit_unit_prop "$SDM_UNIT" User)" sdm
 t "fresh config private to root" "$(stat -c '%u:%a' "$SDM_SYSCONFIG")" 0:600
 t "worker cannot write administrative directory" "$(kit_as_worker "$SDM_HOME_DIR" test -w "$KIT_DIR"; echo $?)" 1
 hasnt "cluster credential hidden" "$out" example-cluster-value
+# Load balancer health check: turned on, kept, then turned off; each change restarts the worker.
+out=$(SDM_ORCHESTRATOR_PROBES=:9191 fresh_install 2>&1); t "health check turned on" "$?" 0
+has "health check answers after start" "$out" "health check http://127.0.0.1:9191/liveness answers 200"
+t "health check written" "$(kit_envfile_get "$SDM_SYSCONFIG" SDM_ORCHESTRATOR_PROBES)" :9191
+has "health check in the final summary" "$out" "HTTP :9191/liveness"
+pid=$(kit_unit_main_pid "$SDM_UNIT")
+out=$(fresh_install 2>&1); t "rerun keeps the health check" "$?" 0
+t "health check still written" "$(kit_envfile_get "$SDM_SYSCONFIG" SDM_ORCHESTRATOR_PROBES)" :9191
+t "unchanged health check does not restart" "$(kit_unit_main_pid "$SDM_UNIT")" "$pid"
+out=$(SDM_ORCHESTRATOR_PROBES=none fresh_install 2>&1); t "health check turned off" "$?" 0
+t "health check removed" "$(kit_envfile_has "$SDM_SYSCONFIG" SDM_ORCHESTRATOR_PROBES; echo $?)" 1
+hasnt "no health check test without one" "$out" "/liveness answers"
+python3 -c 'import socket,time
+s=socket.socket(); s.bind(("0.0.0.0",9393)); s.listen(1); time.sleep(60)' & squatter=$!
+sleep 1
+out=$(SDM_ORCHESTRATOR_PROBES=:9393 fresh_install 2>&1); t "health check port held by another program -> 3" "$?" 3
+has "taken health check port named" "$out" "Port 9393, chosen for the health check, is already in use."
+t "refused before changing the worker" "$(kit_envfile_has "$SDM_SYSCONFIG" SDM_ORCHESTRATOR_PROBES; echo $?)" 1
+kill "$squatter" 2>/dev/null; wait "$squatter" 2>/dev/null
 out=$(KIT_DELINEA=yes DELINEA_USERNAME=fixture-user DELINEA_PASSWORD=fixture-pass fresh_install 2>&1)
 t "initial Delinea provisioning" "$?" 0
 pid=$(kit_unit_main_pid "$SDM_UNIT")

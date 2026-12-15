@@ -54,6 +54,12 @@ if rc != 0:
     check("stderr has the error: line", ("error: " + d["message"]) in errtxt)
 r = d["report"]
 check("report basics", r["kit"] == "sdm-proxy-cluster-kit" and r["mode"] == "check" and r["hostname"] and r["exit_code"] == rc)
+check("worker_role always present", "worker_role" in r and r["worker_role"] in (None, "standard", "bridge", "bridged_proxy"))
+check("health_check always present", "health_check" in r and (r["health_check"] is None or
+      (set(r["health_check"]) == {"address", "liveness"} and r["health_check"]["liveness"] in ("ok", "failed", "not_checked"))))
+check("resource_connectivity always present", isinstance(r.get("resource_connectivity"), list) and all(
+      set(e) == {"target", "host", "port", "result", "addresses", "ssh_banner"} and
+      e["result"] in ("reachable", "partly_reachable", "unreachable", "unresolved", "invalid") for e in r["resource_connectivity"]))
 f = r["findings"]
 check("findings well formed", all(set(x) == {"severity", "message", "fix"} and x["severity"] in ("fail", "warn")
                                   and isinstance(x["fix"], list) for x in f))
@@ -115,7 +121,8 @@ ck_script_ok() { local v; v=$(script --version 2>/dev/null | grep -oE '[0-9]+\.[
   [ -n "$v" ] && [ "${v%%.*}" -ge 2 ] && { [ "${v%%.*}" -gt 2 ] || [ "${v#*.}" -ge 25 ]; }; }
 if prep_need script >/dev/null 2>&1 && ck_script_ok; then
   ck_worker SDM_HOME=/home/sdm/.sdm SDM_LOG_OUTPUT=stdout
-  env NO_COLOR=1 KIT_CHECK_DELINEA=no timeout 120 script -qfec "bash $CK_KIT check" /dev/null > "$O" 2>&1 </dev/null
+  # KIT_TARGETS: script(1) delivers the pty one EOF, which only the first prompt can consume.
+  env NO_COLOR=1 KIT_CHECK_DELINEA=no KIT_TARGETS=127.0.0.1:8443 timeout 120 script -qfec "bash $CK_KIT check" /dev/null > "$O" 2>&1 </dev/null
   t_has "4: without --json a terminal gets the prompt" "$O" "Advertised Address of the proxy cluster"
   env NO_COLOR=1 KIT_CHECK_DELINEA=no timeout 120 script -qfec "bash $CK_KIT check --json" /dev/null > "$O" 2>&1 </dev/null
   t_hasnt "4: --json does not prompt" "$O" "Advertised Address of the proxy cluster"

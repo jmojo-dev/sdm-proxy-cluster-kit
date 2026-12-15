@@ -1,0 +1,33 @@
+StrongDM Proxy Cluster Kit License
+
+Copyright (c) 2026 Jared Morris. All rights reserved.
+
+This is not an open-source license. The source is public so that you can read
+and verify what you run.
+
+1. Permitted use. You may download an unmodified release of this kit from
+   https://github.com/jmojo-dev/sdm-proxy-cluster-kit/releases and run it, by one
+   of the installation methods documented in that release's README (for example
+   the checksum-verified curl command), on systems you administer, to install,
+   check, debug, bundle logs for and remove StrongDM proxy cluster workers. You
+   may read the source to review it.
+
+2. Not permitted. Without the copyright holder's prior written permission, you
+   may not modify the kit or run a modified copy, create derivative works from
+   it, copy parts of it into other software, or redistribute, sublicense, sell
+   or host it for others, in whole or in part.
+
+3. No support. Support, if any, is offered only for unmodified releases run as
+   documented. A modified copy, or the kit used any other way, is not supported.
+
+4. No warranty. THE KIT IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,
+   EXPRESS OR IMPLIED, INCLUDING THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR
+   A PARTICULAR PURPOSE AND NON-INFRINGEMENT. IN NO EVENT SHALL THE COPYRIGHT
+   HOLDER BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN
+   ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION
+   WITH THE KIT OR ITS USE.
+
+5. Third parties. StrongDM software, which the kit downloads and installs, is
+   licensed separately by its owner. This license grants no rights to it.
+
+6. Termination. Your permission ends automatically if you break these terms.

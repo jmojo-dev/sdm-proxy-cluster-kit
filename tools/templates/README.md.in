@@ -13,7 +13,8 @@ It does the parts of `sdm install --worker` that people usually get wrong by han
 - **Access:** a user that can `sudo`. The installer needs root to create the account, write the unit and install the CLI.
 - **A proxy cluster:** in the Admin UI, go to **Networking > Proxy Clusters**, create the cluster, then **Add authentication key**. You get an access key (starts with `pk-`) and a secret key. Set the cluster's **Advertised Address** to the hostname and port clients will reach, for example `sdm-proxy.example.com:443`.
 - **Outbound:** TCP 443 to your control plane (`app.strongdm.com`, `app.eu.strongdm.com` or `app.uk.strongdm.com`) and to the matching downloads host.
-- **Inbound:** TCP 443 to the worker from StrongDM clients or from your load balancer. You can pick a different port during install.
+- **Inbound:** TCP 443 to the worker from StrongDM clients or from your load balancer. You can pick a different port during install. Behind a load balancer, also TCP 9090 from it for the [health check](#load-balancer-health-check).
+- **A standard proxy cluster:** the kit doesn't install workers for a [bridged proxy cluster](#bridged-proxy-clusters).
 
 ## Install
 
@@ -54,15 +55,15 @@ You pick **1 New install** from the menu, then answer these in order. Nothing on
 5. **CA certificate if the proxy inspects TLS**: only asked when a proxy is in use. Enter skips.
 6. **How will StrongDM clients reach this worker?**
    - **Directly, on port 443**: the worker listens on 443. Set the cluster's Advertised Address to this host's DNS name and `:443`.
-   - **Through a load balancer**: the worker listens on 8443 and the load balancer forwards to it. Set the Advertised Address to the load balancer's DNS name and listener port, and point its health check at 8443.
+   - **Through a load balancer**: the worker listens on 8443 and the load balancer forwards to it. Set the Advertised Address to the load balancer's DNS name and listener port. The installer then offers an HTTP health check on port 9090. See [Load balancer health check](#load-balancer-health-check).
    - **Another port**: you type the port.
 
    On a rerun the worker keeps its current port unless you ask to change it.
-7. **Confirm**: a summary showing the region, port, the Advertised Address to set, the proxy (credentials hidden), and the length and character classes of each secret, never the value.
+7. **Confirm**: a summary showing the region, port, the Advertised Address to set, the health check, the proxy (credentials hidden), and the length and character classes of each secret, never the value.
 
 If the key pair you enter differs from the one sealed on this worker, the summary says **ROTATING** and the installer asks before rotating. See [Rotate the cluster key](#rotate-the-cluster-key).
 
-The summary at the end prints the `firewall-cmd` or `ufw` command to open the port if a host firewall is blocking it.
+The summary at the end prints the `firewall-cmd` or `ufw` command to open the listen port and the health check port if a host firewall is blocking them.
 
 ### Port 443
 
@@ -71,6 +72,35 @@ New workers listen on `:443`. Ports below 1024 normally need root, so the system
 StrongDM's own examples run workers on 8443 behind a load balancer on 443. Answer **Through a load balancer** for that setup, or set `SDM_BIND_ADDRESS=:8443` for an unattended install. Whatever you pick, the **Advertised Address** on the proxy cluster must be the address clients actually connect to.
 
 Changing the port on an existing worker restarts it and drops active sessions.
+
+### Load balancer health check
+
+Give the load balancer an HTTP health check instead of a TCP check on the worker's port. The kit sets `SDM_ORCHESTRATOR_PROBES=:9090`, and the worker answers `GET /liveness` on that port with 200.
+
+| Load balancer setting | Value |
+| --- | --- |
+| Target group | TCP, port 8443 (the worker's listen port) |
+| Health check | HTTP, port 9090, path `/liveness`, healthy on 200 |
+| Interval and threshold | 30 seconds or less, unhealthy after 2 or 3 failures |
+
+What it buys you is a cleaner update. When StrongDM restarts a worker to update it during the cluster's maintenance window, a worker with the health check keeps answering for about 90 seconds, then stops answering and keeps serving open sessions for another 90 seconds before it exits. The load balancer moves new clients to other workers in that time. With a TCP check, the load balancer only notices once the port has closed. The timings suit AWS NLB defaults.
+
+What it doesn't tell you: `/liveness` answers 200 as soon as the worker process starts, before it has authenticated. It shows the worker is running, not that it can serve. A worker that can't authenticate exits and restarts, so it doesn't stay healthy for long. Use `check` for the real state.
+
+New workers behind a load balancer are asked whether to turn it on. On any run, set `SDM_ORCHESTRATOR_PROBES=:9090` (any port from 1024 to 65535 other than the listen port) to turn it on, or `SDM_ORCHESTRATOR_PROBES=none` to turn it off. Changing it restarts the worker. Open the port to the load balancer in your security group. `check` calls `/liveness` and reports anything but 200.
+
+### Bridged proxy clusters
+
+A [bridged proxy cluster](https://docs.strongdm.com/admin/networking/proxy-clusters/bridged-proxy-clusters) reaches resources in a network that allows no inbound connections. Bridge workers (`SDM_BRIDGE=local`) run outside that network behind a load balancer. Bridged proxy workers (`SDM_BRIDGE=host:port`) run inside it, listen on nothing, and open tunnels out to the bridges.
+
+The kit installs standard workers only, and `install` stops before asking for anything if it finds `SDM_BRIDGE` in your shell, in `/etc/sysconfig/sdm*`, on a StrongDM unit, or on a running StrongDM process. Otherwise the kit would quietly turn the worker into a standard one: a replacement drops the setting, and a repair waits for a log line a bridge never writes. Either way the control plane still accepts the worker, so the install would look successful while the cluster stopped carrying traffic. Install and repair those workers with `sdm install --worker --bridge ...`.
+
+`check` does understand both roles:
+
+- On a bridge, it looks for `running bridge worker` instead of authsync, and reads the bridge's periodic `bridge monitor` log line. A count of 0 tunnels is a failure: clients that reach that bridge wait 30 seconds and are dropped.
+- On a bridged proxy worker, it skips the listen port and Advertised Address tests, connects to the bridge address directly, and counts failed tunnel connections in the last hour.
+
+The tunnels never go through `HTTPS_PROXY`. Inside workers need a direct outbound TCP path to the bridges.
 
 ### Behind an HTTPS proxy
 
@@ -98,7 +128,7 @@ If a rotation is interrupted, run install again with either pair and it finishes
 | --- | --- | --- |
 | `install` | 1 New install | Installs a worker, or repairs one the kit installed earlier. Asks for every secret before it changes anything. |
 | `debug` | 2 Debug install | Sets `SDM_VERBOSE=true`, restarts the worker, follows its log, and puts the old setting back when you press Ctrl-C or after 30 minutes. |
-| `check` | 3 Check install | Checks the host, the install layout (account, unit, sealed keys), DNS and HTTPS to the control plane, whether the worker updates itself, the listen port, the firewall, the Advertised Address clients use, and recent worker logs, then lists the likely problems first. `check --json` prints one JSON report for fleets and scripts. Logging in to Secret Server to test the credentials is off unless you turn it on. |
+| `check` | 3 Check install | Checks the host, the install layout (account, unit, sealed keys), the worker's role, DNS and HTTPS to the control plane, whether the worker updates itself, the listen port, the load balancer health check, the firewall, the Advertised Address clients use, recent worker logs, and (network only) whether resources you name are reachable, then lists the likely problems first. `check --json` prints one JSON report for fleets and scripts. Logging in to Secret Server to test the credentials is off unless you turn it on. |
 | `bundle` | 4 Support bundle | Writes `/var/tmp/sdm-proxy-cluster-kit-bundle-<host>-<time>.tar.gz` (0600) with a check report, the worker's journal, unit and status, the environment file, sealed key names, versions, host and time-sync details, listening sockets and earlier kit logs. Secret values are removed. |
 | `uninstall` | 5 Remove worker | Stops the worker and removes everything the kit installed for it. Refuses installs the kit didn't make. |
 
@@ -112,9 +142,34 @@ The worker updates itself. Check warns if `SDM_DISABLE_UPDATE=true` turns that o
 
 A pass only proves the address works from inside your network. Hairpin NAT, or a security group that only admits the load balancer, can still block clients. Confirm from a client network with `curl -k https://<address>/`: a worker answers 404.
 
+### Check the network path to a resource
+
+**This is a network connectivity check only.** It answers one question: can this host resolve the resource's name and open a TCP connection to its port? It doesn't log in, doesn't use the resource's credentials, sends no data to the resource (on port 22 it only reads the greeting an SSH server sends), and doesn't connect through StrongDM. A pass means the network path from this worker is open. It doesn't mean users can connect: the resource's credentials, its settings in StrongDM and the users' access are separate questions.
+
+`check` asks for resources one at a time as `host:port` (Enter when done), or reads `KIT_TARGETS`, separated by spaces or commas:
+
+```bash
+KIT_TARGETS='db.internal:5432 10.0.0.5:22 [fd00::5]:3389' /opt/sdm-proxy-cluster-kit/sdm-proxy-cluster-kit.sh check
+```
+
+For each resource it resolves the name (all addresses, from this host's resolver), then opens a TCP connection to every address and reports the time it took. A failure names the likely cause:
+
+| Result | What it usually means |
+| --- | --- |
+| does not resolve | The name isn't in this host's DNS. A private zone must be served by this host's DNS servers (for example a Route 53 private hosted zone associated with the worker's VPC). |
+| refused | The host answered, but nothing listens on that port, or its own firewall rejects the connection. |
+| no answer within 5 s | A security group, network ACL or firewall drops the traffic, or the host is down. |
+| no route | This host has no route to the address: route tables, VPC peering, transit gateway or VPN. |
+| some addresses fail | The name has several addresses and only some accept connections. A connection that tries a failing address first can be slow or fail. Fix the path to those addresses, or remove them from DNS. |
+| port 22, no SSH greeting | Something accepted the connection but isn't an SSH server, or it's a load balancer with no healthy targets. |
+
+`check` doesn't list the cluster's resources itself: the worker learns them from the control plane and doesn't expose them on the host. `KIT_RDP_HOST` in the Delinea section runs the same test (default port 3389).
+
 ### Fleet checks with --json
 
 `check --json` (or `KIT_OUTPUT=json`) prints exactly one JSON object on stdout, sends the human report to stderr, and never prompts. Exit codes don't change: 1 means at least one failure, and `ok` is then false. Each entry in `report.findings` has `severity`, `message` and `fix`, a list of lines. Secret values are never included.
+
+`report.worker_role` is `standard`, `bridge` or `bridged_proxy`, or null when there is no worker to read. `report.health_check` is null when `SDM_ORCHESTRATOR_PROBES` is unset, and otherwise `{"address": ":9090", "liveness": "ok"}`. `liveness` is `failed` when the worker answered something other than 200, and `not_checked` when it couldn't be asked, for example because the worker isn't running. Both fields are always present. `report.resource_connectivity` is always present too: one entry per resource tested, `[]` when none. Each entry is `{"target", "host", "port", "result", "addresses", "ssh_banner"}`. `result` is `reachable`, `partly_reachable`, `unreachable`, `unresolved` or `invalid` (not `host:port`; `host` and `port` are then null). Each address is `{"address", "tcp", "connect_ms"}`, where `tcp` is `open`, `refused`, `timeout`, `no_route` or `error`, and `connect_ms` is set only when it's `open`. `ssh_banner` is the SSH server's greeting, only for port 22. Like the text report, these are network results only. Treat a key you don't recognise as additive and ignore it.
 
 ```bash
 aws ssm send-command --document-name AWS-RunShellScript \
@@ -167,7 +222,7 @@ export SDM_APP_DOMAIN=app.strongdm.com
 export SDM_PROXY_CLUSTER_ACCESS_KEY="$(aws secretsmanager get-secret-value --secret-id sdm/worker/access-key --query SecretString --output text)"
 export SDM_PROXY_CLUSTER_SECRET_KEY="$(aws secretsmanager get-secret-value --secret-id sdm/worker/secret-key --query SecretString --output text)"
 # Optional:
-# export SDM_BIND_ADDRESS=:8443
+# export SDM_BIND_ADDRESS=:8443 SDM_ORCHESTRATOR_PROBES=:9090   # behind a load balancer
 # export KIT_DELINEA=yes DELINEA_USERNAME=... DELINEA_PASSWORD=... DELINEA_SERVER_URL=https://example.secretservercloud.com
 bash ./install.sh
 ```
@@ -221,7 +276,7 @@ Generated from the `# @env` comments in `src/`.
 | --- | --- |
 | all | Copies the kit to `/opt/sdm-proxy-cluster-kit`. Runs as root save a log of the run. |
 | `install` | Creates the `sdm` account, downloads the StrongDM CLI for your region and checks its SHA-256, writes the systemd unit and `/etc/sysconfig/sdm-worker`, and seals the keys as `sdm`. The worker doesn't start unless sealing succeeded. SELinux stays enforcing. |
-| `install` on a worker the kit made | Keeps the worker's identity and any extra lines you added to the environment file. If a previous run was interrupted, run install again with the same answers and it finishes the job. Changing the region, port or keys restarts the worker and drops sessions. |
+| `install` on a worker the kit made | Keeps the worker's identity and any extra lines you added to the environment file. If a previous run was interrupted, run install again with the same answers and it finishes the job. Changing the region, port, health check or keys restarts the worker and drops sessions. |
 | Delinea credentials | First install: answer yes to the Delinea question, or set `KIT_DELINEA=yes` with `DELINEA_USERNAME` and `DELINEA_PASSWORD`. Reruns keep the sealed pair and remove any plaintext copies from the environment file. To change it, answer yes to rotation or set `KIT_ROTATE_DELINEA=yes` with both new values. If the worker reads credentials from `SDM_SECRETS_FILE`, change them there. |
 | `install` replacing another install | See [Replacing an existing StrongDM install](#replacing-an-existing-strongdm-install). After a power loss or `kill -9` mid-replacement, run install again and it recovers. |
 | `debug` | Adds a systemd drop-in under `/run` with `SDM_VERBOSE=true` and restarts the worker, which drops active sessions. A systemd timer removes it after `KIT_DEBUG_MINUTES` (default 30) even if the kit is killed. A reboot also removes it. `KIT_DEBUG_KEEP=1` leaves verbose logging on. |
@@ -240,7 +295,10 @@ Generated from the `# @env` comments in `src/`.
 | AWS SSM browser console | Large pastes are slow and sometimes cut off. Wait for the echo to finish before pressing Enter. `aws ssm start-session` from a local terminal pastes more reliably. |
 | Menu answers itself or skips a question | Something after the block was pasted too, and the kit read it as answers. Paste only the block. |
 | `Port 443 is already in use by another program` | Run `ss -ltnp 'sport = :443'` to see what owns it. Stop it, or rerun and choose a custom port. |
+| `This host is set up for a bridged proxy cluster` | `SDM_BRIDGE` is set somewhere on the host. The error lists where. See [Bridged proxy clusters](#bridged-proxy-clusters). Nothing was changed. |
+| Load balancer marks a running worker unhealthy | Run `curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:9090/liveness` on the worker. 200 means the security group or the health check's port or path is wrong. No answer means `SDM_ORCHESTRATOR_PROBES` isn't set, or another program holds the port: `check` shows which. |
 | Clients time out but `check` passes | The proxy cluster's Advertised Address doesn't match the host and port, or a security group or load balancer isn't forwarding that port. Run `check` with `KIT_ADVERTISED_ADDRESS` set to test the address clients use. |
+| Users can't reach one resource through the cluster | Run `check` with `KIT_TARGETS=host:port` on a worker. It tests DNS and TCP from the worker to the resource and names the likely cause. It's a network test only: if it passes, look at the resource's credentials and settings in StrongDM. |
 | `needs bash 4.2+` | The OS is too old. See [Before you start](#before-you-start). |
 | `curl` or `unzip` missing | `install` installs them with dnf, yum or apt. Without repo access: `dnf install -y curl unzip` or `apt-get install -y curl unzip`. |
 | `gzip or sha256sum is missing` | Minimal images only: `dnf install -y gzip coreutils` (or yum or apt-get), then paste again. |
@@ -270,10 +328,14 @@ On every push and pull request, CI runs the build check, shellcheck and actionli
 
 ### Cutting a release
 
-Bump `VERSION`, rebuild, add `tests/results/<version>.md`, merge to `main`, then tag: `git tag v<version> && git push origin v<version>`. The release workflow checks that the tag matches `VERSION`, reruns CI, attests build provenance, waits for a maintainer to approve the `release` environment, publishes `dist/` as an immutable release, and verifies what it published. Check a download with:
+Bump `VERSION`, rebuild, add a `## <version>` section to `CHANGELOG.md` (the release notes; a tag without one is refused) and `tests/results/<version>.md`, merge to `main`, then tag: `git tag v<version> && git push origin v<version>`. The release workflow checks that the tag matches `VERSION`, reruns CI, attests build provenance, waits for a maintainer to approve the `release` environment, publishes `dist/` as an immutable release, and verifies what it published. Check a download with:
 
 ```bash
 gh release verify-asset v<version> ./install.sh --repo jmojo-dev/sdm-proxy-cluster-kit
 gh attestation verify ./install.sh --repo jmojo-dev/sdm-proxy-cluster-kit \
   --signer-workflow jmojo-dev/sdm-proxy-cluster-kit/.github/workflows/release.yml
 ```
+
+## License
+
+The kit is source-available, not open source. You may run unmodified releases by the installation methods documented here, on systems you administer, and read the source to verify it. You may not modify it, run a modified copy, reuse parts of it, or redistribute it without written permission. Support covers only unmodified releases run as documented. See [LICENSE](LICENSE) for the terms.
