@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 # Mock Delinea Secret Server for tests/check (python 2.7 and 3.x).
-# 127.0.0.1:8080 /SecretServer/...  plus a bare TCP listener on 127.0.0.1:8443
-# (stands in for the worker's bind port).
+# 127.0.0.1:8080 /SecretServer/... and /liveness, plus a bare TCP listener on 127.0.0.1:8443
+# (stands in for the worker's bind port), and port 22 on 127.0.0.1 (SSH greeting) and 127.0.0.2 (silent).
 import json, socket, threading
 try:
     from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -26,6 +26,8 @@ class H(BaseHTTPRequestHandler):
     def do_HEAD(self):
         self.send_response(200); self.end_headers()
     def do_GET(self):
+        if self.path == "/liveness":   # stands in for the worker's SDM_ORCHESTRATOR_PROBES endpoint
+            self.send_response(200); self.end_headers(); return
         if self.path == "/SecretServer/api/v1/healthcheck":
             return self.j(200, {"healthy": True})
         if self.path.startswith("/SecretServer/api/v1/secrets/"):
@@ -53,5 +55,17 @@ def bind_port():
     while True:
         c, _ = s.accept(); c.close()
 
+def port22(addr, greeting):   # tests/check/resources.sh: an SSH server, and a silent listener on port 22
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    s.bind((addr, 22)); s.listen(5)
+    while True:
+        c, _ = s.accept()
+        if greeting:
+            c.sendall(greeting)
+        c.close()
+
 t = threading.Thread(target=bind_port); t.daemon = True; t.start()
+for a, g in (("127.0.0.1", b"SSH-2.0-OpenSSH_fixture\r\n"), ("127.0.0.2", b"")):
+    t = threading.Thread(target=port22, args=(a, g)); t.daemon = True; t.start()
 HTTPServer(("127.0.0.1", 8080), H).serve_forever()

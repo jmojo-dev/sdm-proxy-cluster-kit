@@ -313,6 +313,59 @@ kit_find_node_procs() {
 kit_proc_env() {
   tr '\0' '\n' < "/proc/$1/environ" 2>/dev/null | awk -v k="$2" 'index($0,k"=")==1{print substr($0,length(k)+2); f=1; exit} END{exit !f}'
 }
+
+# ---------------------------------------------------------------- bridged proxy clusters
+# SDM_BRIDGE picks a worker's role in its proxy cluster: unset is a standard
+# proxy worker, "local" a bridge worker (accepts clients and the tunnels of the
+# workers inside a locked network, never reaches resources), host:port a bridged
+# proxy worker (listens on nothing; dials out to the bridges at that address).
+# The kit installs standard workers only.
+# kit_bridge_role VALUE -> standard | bridge | bridged_proxy
+kit_bridge_role() { case $1 in "") echo standard;; local) echo bridge;; *) echo bridged_proxy;; esac; }
+kit_bridge_role_text() {
+  case $(kit_bridge_role "$1") in
+    standard) echo "standard proxy worker";;
+    bridge) echo "bridge worker";;
+    *) echo "bridged proxy worker that dials out to the bridges at $1";;
+  esac
+}
+# kit_bridge_scan -> "where|value" per SDM_BRIDGE setting on this host: env files
+# in /etc/sysconfig, the Environment= and EnvironmentFile= of StrongDM units, a
+# --bridge flag in their ExecStart, and running StrongDM processes. Values are
+# addresses, never secrets; control characters are replaced.
+kit_bridge_scan() {
+  local f u v pid _ cmd
+  for f in /etc/sysconfig/sdm*; do
+    [ -f "$f" ] || continue
+    case $f in "$SDM_SYSCONFIG".*) continue;; esac
+    v=$(kit_envfile_get "$f" SDM_BRIDGE 2>/dev/null) && kit_bridge_hit "$f" "$v"
+  done
+  if kit_has_systemd; then
+    for u in "${KIT_FOREIGN_UNITS[@]}"; do
+      kit_unit_exists "$u" || continue
+      v=$(kit_unit_prop "$u" Environment | tr ' ' '\n' | sed -n 's/^SDM_BRIDGE=//p' | head -1)
+      kit_bridge_hit "unit $u Environment=" "$v"
+      for f in $(kit_unit_prop "$u" EnvironmentFiles | grep -oE '/[^ ]+'); do
+        case $f in /etc/sysconfig/sdm*) continue;; esac       # scanned above
+        [ -f "$f" ] && v=$(kit_envfile_get "$f" SDM_BRIDGE 2>/dev/null) && kit_bridge_hit "$f (unit $u)" "$v"
+      done
+      v=$(kit_unit_prop "$u" ExecStart | grep -oE -- '--bridge[= ][^ ;]+' | head -1)
+      kit_bridge_hit "unit $u ExecStart" "${v#--bridge?}"
+    done
+  fi
+  while IFS='|' read -r pid _; do
+    [[ $pid =~ ^[0-9]+$ ]] || continue
+    v=$(kit_proc_env "$pid" SDM_BRIDGE) && kit_bridge_hit "process $pid environment" "$v"
+    cmd=$(tr '\0' ' ' < "/proc/$pid/cmdline" 2>/dev/null)
+    v=$(printf '%s' "$cmd" | grep -oE -- '--bridge[= ][^ ]+' | head -1)
+    kit_bridge_hit "process $pid arguments" "${v#--bridge?}"
+  done < <(kit_find_node_procs)
+}
+kit_bridge_hit() { # WHERE VALUE -> one scan line when VALUE is set (sdm treats an empty value as unset)
+  local v=${2#[\"\']}; v=${v%[\"\']}
+  [ -n "$v" ] && printf '%s|%s\n' "$1" "${v//[[:cntrl:]|]/?}"
+  return 0
+}
 # Detach worker programs from the operator's controlling terminal. Keep the
 # wrapper waiting even with older setsid versions that lack --wait.
 kit_run_unprivileged() (

@@ -15,6 +15,7 @@
 # @env KIT_DELINEA_USERNAME_PATH  the resource's username secret path, e.g. 1234?key=Username (empty = skip)
 # @env KIT_DELINEA_PASSWORD_PATH  the resource's password secret path, e.g. 1234?key=Password (empty = skip)
 # @env KIT_RDP_HOST  RDP target host[:port] to test TCP reachability from this worker (empty = skip)
+# @env KIT_TARGETS  resources to test for network connectivity only (DNS + TCP), host:port separated by spaces or commas; unset = ask (none under --json)
 # @env KIT_ADVERTISED_ADDRESS  the proxy cluster's Advertised Address (host:port, as in the Admin UI) to resolve and connect to from this host (empty = skip)
 # @env KIT_OUTPUT  json = one JSON report on stdout and the human report on stderr, never prompts (same as `check --json`); default text
 # @env KIT_DELINEA_SVC_USERNAME  service-account username, used only when DELINEA_USERNAME is sealed (unreadable by design)
@@ -32,6 +33,8 @@ chk_reset() {
   CHK_SECRETS_FILE=""; CHK_MOUNT_KEYS=""; CHK_MOUNT_FLAT=""; CHK_SEALED_KEYS=""; CHK_SEALED_OK=0
   CHK_STRAY_KEYS=""; CHK_APP_DOMAIN=""; CHK_APP_SRC=""; CHK_WPROXY=""; CHK_SHELL_PROXY=""
   CHK_VERSION=""; CHK_LATEST=""; CHK_AUTOUPDATE=""; CHK_BIND=""; CHK_LPORT=""
+  CHK_BRIDGE=""; CHK_ROLE=""; CHK_PROBES=""; CHK_LIVENESS=not_checked
+  CHK_RES_J=()
   CHK_PSEV=(); CHK_PROBS=(); CHK_FIXES=()
 }
 
@@ -84,6 +87,11 @@ chk_discover() {
   elif v=$(kit_envfile_get "$CHK_ENVFILE" SDM_HOME); then CHK_HOME=$(chk_unquote "$v"); CHK_HOME_SRC="$CHK_ENVFILE"
   elif [ -n "$CHK_PCWD" ]; then CHK_HOME=$CHK_PCWD; CHK_HOME_SRC="worker working directory"
   else CHK_HOME=$SDM_HOME_DIR; CHK_HOME_SRC="kit standard (no worker found)"; fi
+  # The worker's role in its cluster (SDM_BRIDGE) and its health check, as the worker sees them.
+  # No role when there is neither a worker process nor an environment file to read.
+  CHK_BRIDGE=$(chk_cfg SDM_BRIDGE); CHK_BRIDGE=${CHK_BRIDGE//[[:cntrl:]]/?}
+  if [ -n "$CHK_PID" ] || [ -r "$CHK_ENVFILE" ]; then CHK_ROLE=$(kit_bridge_role "$CHK_BRIDGE"); fi
+  CHK_PROBES=$(chk_cfg SDM_ORCHESTRATOR_PROBES); CHK_PROBES=${CHK_PROBES//[[:cntrl:]]/?}
   if v=$(chk_cfg SDM_APP_DOMAIN) && [ -n "$v" ]; then CHK_APP_DOMAIN=$v; CHK_APP_SRC="SDM_APP_DOMAIN"
   else CHK_APP_DOMAIN=${KIT_APP_DOMAINS[0]}; CHK_APP_SRC="default (SDM_APP_DOMAIN unset)"; fi
   # Make every network check below use the worker's proxy settings, not the operator's.
@@ -151,10 +159,23 @@ chk_layout() {
   chk_binary
   chk_procs
   chk_envfile
+  chk_role
   chk_homes
   chk_secretsrc
   chk_stray
   chk_other_units
+}
+
+# The kit installs standard workers. Bridge and bridged proxy workers are
+# checked for what their role does: a bridge listens but never authsyncs, a
+# bridged proxy worker listens on nothing and dials out to the bridges.
+chk_role() {
+  case $CHK_ROLE in
+    "") return 0;;
+    standard) ok "role: standard proxy worker (SDM_BRIDGE unset)";;
+    *) info "role: $(kit_bridge_role_text "$CHK_BRIDGE") (SDM_BRIDGE=$CHK_BRIDGE), part of a bridged proxy cluster"
+       note "the kit's install does not manage bridged clusters; the checks below are adjusted for this role";;
+  esac
 }
 
 chk_user() {
@@ -473,11 +494,59 @@ cp proxy-ca.crt /usr/local/share/ca-certificates/ && update-ca-certificates     
   b=$(chk_cfg SDM_BIND_ADDRESS); [ -n "$b" ] || b=$SDM_BUILTIN_BIND
   port=${b##*:}; CHK_BIND=$b
   if [[ ! $port =~ ^[0-9]+$ ]]; then chk_warn "cannot parse SDM_BIND_ADDRESS '$b'" ""; return; fi
-  CHK_LPORT=$port
-  if [ -z "$CHK_PID" ]; then info "worker not running: bind port $port not checked"
-  elif chk_listening "$port"; then ok "something listens on tcp/$port (worker bind address $b)"
-  else chk_fail "nothing listens on tcp/$port although the worker is running (bind address $b)" "journalctl -u $SDM_UNIT -n 100 --no-pager | grep -iE 'bind|listen|address'"; fi
-  chk_firewall "$port"
+  if [ "$CHK_ROLE" = bridged_proxy ]; then
+    info "a bridged proxy worker listens on no port (SDM_BIND_ADDRESS is ignored): clients reach it through the bridges"
+    chk_bridge_link
+  else
+    CHK_LPORT=$port
+    if [ -z "$CHK_PID" ]; then info "worker not running: bind port $port not checked"
+    elif chk_listening "$port"; then ok "something listens on tcp/$port (worker bind address $b)"
+    else chk_fail "nothing listens on tcp/$port although the worker is running (bind address $b)" "journalctl -u $SDM_UNIT -n 100 --no-pager | grep -iE 'bind|listen|address'"; fi
+    chk_firewall "$port"
+  fi
+  chk_health
+}
+
+# A bridged proxy worker opens plain IPv4 TCP connections to the bridge address
+# itself: HTTPS_PROXY is not used for them, so test direct, as the worker does.
+chk_bridge_link() {
+  local a=$CHK_BRIDGE h p
+  h=${a%:*}; p=${a##*:}; h=${h#[}; h=${h%]}
+  if [ "$h" = "$a" ] || [[ ! $p =~ ^[0-9]{1,5}$ ]]; then
+    chk_fail "SDM_BRIDGE=$a is not local or host:port: the worker cannot start" "set SDM_BRIDGE=<bridge load balancer>:<port> in $CHK_ENVFILE, then systemctl restart $SDM_UNIT"
+    return 0
+  fi
+  if kit_tcp_ok "$h" "$p"; then ok "TCP $h:$p (the bridges) reachable directly from this host"
+  else
+    chk_fail "TCP $h:$p (the bridges) is not reachable directly from this host: the worker cannot open its tunnels" \
+"allow outbound TCP from this host to $h:$p; the tunnels do not go through HTTPS_PROXY
+check that the bridge workers run and that their load balancer forwards $p to them"
+    [ -z "$CHK_WPROXY" ] || note "this worker has an HTTPS proxy for the control plane, but bridge tunnels never use it"
+  fi
+}
+
+# GET /liveness on SDM_ORCHESTRATOR_PROBES. It answers 200 from process start,
+# so it proves the worker is running, not that it authenticated.
+chk_health() {
+  local a=$CHK_PROBES h p code
+  if [ -z "$a" ]; then
+    [ "$CHK_ROLE" = bridged_proxy ] || info "no HTTP health check (SDM_ORCHESTRATOR_PROBES unset): a load balancer can only TCP-check port ${CHK_LPORT:-<listen port>}"
+    return 0
+  fi
+  h=${a%:*}; p=${a##*:}
+  case $h in ""|0.0.0.0) h=127.0.0.1;; esac
+  if [[ ! $p =~ ^[0-9]{1,5}$ ]]; then chk_warn "cannot parse SDM_ORCHESTRATOR_PROBES '$a'" "set SDM_ORCHESTRATOR_PROBES=:9090 in $CHK_ENVFILE, then systemctl restart $SDM_UNIT"; return 0; fi
+  if [ -z "$CHK_PID" ]; then info "worker not running: health check on port $p not tested"; return 0; fi
+  if ! kit_have curl; then info "curl is not installed: health check on port $p not tested"; return 0; fi
+  code=$(curl -q -s -o /dev/null -w '%{http_code}' --noproxy '*' --max-time 5 "http://$h:$p/liveness" 2>/dev/null </dev/null)
+  if [ "$code" = 200 ]; then CHK_LIVENESS=ok; ok "health check http://$h:$p/liveness answers 200 (SDM_ORCHESTRATOR_PROBES=$a)"
+  else
+    CHK_LIVENESS=failed
+    chk_fail "health check http://$h:$p/liveness answered ${code/#000/nothing} instead of 200: a load balancer marks this worker unhealthy" \
+"journalctl -u $SDM_UNIT -n 100 --no-pager | grep -i probes
+ss -ltnp 'sport = :$p'      # is the worker, or something else, on the port?"
+  fi
+  chk_firewall "$p"
 }
 
 # Workers update themselves; workers in a cluster take turns during the
@@ -534,6 +603,11 @@ chk_local_addrs() { # this host's addresses, one per line (ip, else the kernel's
 chk_advertised() {
   local a host port ips ip locals loop="" mine="" others="" lp=$CHK_LPORT
   local p6='^\[([0-9A-Fa-f:.]+)\]:([0-9]{1,5})$' p4='^([A-Za-z0-9._-]+):([0-9]{1,5})$'
+  if [ "$CHK_ROLE" = bridged_proxy ]; then
+    info "Advertised Address not tested: in a bridged cluster it points at the bridges, not at this worker"
+    note "run this check on a bridge worker to test it"
+    return 0
+  fi
   chk_ask KIT_ADVERTISED_ADDRESS "Advertised Address of the proxy cluster, host:port as in the Admin UI"
   a=$(kit_trim "${KIT_ADVERTISED_ADDRESS:-}"); a=${a#*://}; a=${a%/}
   if [ -z "$a" ]; then
@@ -641,7 +715,7 @@ chk_logs() {
   kit_section "4. Recent logs"
   if [ "$CHK_SYSTEMD" = 0 ] || ! kit_have journalctl; then
     info "no journald here. In a container the worker logs to stdout; on the docker host run:"
-    note "docker logs --since 1h <container> 2>&1 | grep -E 'running proxy worker|initial authsync complete|level=error'"
+    note "docker logs --since 1h <container> 2>&1 | grep -E 'running (proxy|bridge) worker|initial authsync complete|bridge monitor|level=error'"
     return
   fi
   [ "$CHK_UNIT" = 1 ] || { info "unit $SDM_UNIT not installed: no logs to read"; return; }
@@ -650,10 +724,12 @@ chk_logs() {
     s=$(chk_ts "$CHK_PSTART"); started_ago=$(( $(date +%s) - CHK_PSTART ))
     info "worker started $s ($((started_ago/60)) min ago)"
     all=$(journalctl -u "$SDM_UNIT" --since "$s" --no-pager -o cat 2>/dev/null </dev/null | head -20000)
-    if printf '%s\n' "$all" | grep -q 'running proxy worker'; then ok "'running proxy worker' logged since the last start"
+    if [ "$CHK_ROLE" = bridge ]; then chk_logs_bridge "$all" "$s" "$started_ago"
+    elif printf '%s\n' "$all" | grep -q 'running proxy worker'; then ok "'running proxy worker' logged since the last start"
     elif [ $started_ago -gt 120 ]; then chk_fail "no 'running proxy worker' line since the last start: the worker did not get past startup" "journalctl -u $SDM_UNIT --since '$s' --no-pager | head -60"
     else info "'running proxy worker' not logged yet (started under 2 min ago)"; fi
-    if printf '%s\n' "$all" | grep -q 'initial authsync complete'; then ok "'initial authsync complete' logged (talking to the control plane)"
+    if [ "$CHK_ROLE" = bridge ]; then :
+    elif printf '%s\n' "$all" | grep -q 'initial authsync complete'; then ok "'initial authsync complete' logged (talking to the control plane)"
     elif [ $started_ago -gt 120 ]; then chk_warn "no 'initial authsync complete' since the last start: it has not synced with the control plane" \
         "journalctl -u $SDM_UNIT --since '$s' --no-pager | grep -iE 'error|auth|token|connect' | tail -20"
     else info "'initial authsync complete' not logged yet"; fi
@@ -664,10 +740,51 @@ chk_logs() {
   nerr=$(printf '%s' "$errs" | grep -c .); nwrn=$(printf '%s' "$wrns" | grep -c .)
   nstart=$(printf '%s\n' "$lh" | grep -cE 'Started StrongDM worker|Started sdm-worker')
   info "last hour: $(printf '%s' "$lh" | grep -c .) line(s), $nerr error(s), $nwrn warning(s), $nstart start(s)"
+  [ "$CHK_ROLE" != bridged_proxy ] || chk_logs_tunnels "$lh"
   [ "$nstart" -gt 2 ] && chk_warn "$SDM_UNIT started $nstart times in the last hour (restart loop)" "journalctl -u $SDM_UNIT --since -1h --no-pager | grep -iE 'error|exited' | tail -20"
   if [ "$nerr" -gt 0 ]; then
     chk_warn "$nerr error line(s) in the last hour" "journalctl -u $SDM_UNIT --since -1h --no-pager | grep -iE 'level=error|\"level\":\"error\"'"
   fi
+}
+
+# A bridge authenticates before it logs "running bridge worker" and never runs
+# authsync. About every 2 minutes it logs "bridge monitor" with linkCount (the
+# tunnels bridged proxy workers hold open to it, idle or carrying a client) and
+# clientConnectionCount. With no tunnel a client waits 30 s and is dropped.
+chk_logs_bridge() { # ALL_SINCE_START START_TEXT SECONDS_SINCE_START
+  local all=$1 s=$2 ago=$3 last links clients
+  if printf '%s\n' "$all" | grep -q 'running bridge worker'; then ok "'running bridge worker' logged since the last start (it authenticated with the control plane)"
+  elif [ "$ago" -gt 120 ]; then chk_fail "no 'running bridge worker' line since the last start: the bridge did not get past startup" "journalctl -u $SDM_UNIT --since '$s' --no-pager | head -60"
+  else info "'running bridge worker' not logged yet (started under 2 min ago)"; fi
+  info "a bridge does not sync access rules, so no 'initial authsync complete' is expected"
+  last=$(printf '%s\n' "$all" | grep 'bridge monitor' | tail -1)
+  links=$(printf '%s' "$last" | grep -oE 'linkCount"?[=:] *[0-9]+' | grep -oE '[0-9]+$')
+  clients=$(printf '%s' "$last" | grep -oE 'clientConnectionCount"?[=:] *[0-9]+' | grep -oE '[0-9]+$')
+  if [ -z "$last" ]; then info "no 'bridge monitor' line since the last start yet (the bridge logs one about every 2 minutes)"
+  elif [ -z "$links" ]; then info "the last 'bridge monitor' line has no linkCount the kit can read"
+  elif [ "$links" = 0 ]; then
+    chk_fail "the bridge holds no tunnels from bridged proxy workers (linkCount=0 in its last 'bridge monitor' line): clients that reach it wait 30 s and are dropped" \
+"start the bridged proxy workers inside the locked network with SDM_BRIDGE=<this cluster's bridge address>:<port>
+run this kit's check on one of them: it tests its connection to the bridges"
+  elif [ -n "$clients" ] && [ "$links" -le "$clients" ]; then
+    chk_warn "every tunnel from bridged proxy workers is carrying a client ($links tunnel(s), $clients client(s)): a new client waits for a free one" \
+"add bridged proxy workers, or check that the existing ones keep their tunnels open (run this check on them)"
+  else ok "the bridge holds $links tunnel(s) from bridged proxy workers${clients:+, $clients carrying a client} (last 'bridge monitor' line)"; fi
+}
+
+# A bridged proxy worker that cannot reach the bridges logs "failed to connect to
+# bridge"; if none is reachable within 5 s of start it exits with "cannot connect
+# to bridge" and systemd restarts it.
+chk_logs_tunnels() { # LAST_HOUR_LINES
+  local n last
+  n=$(printf '%s\n' "$1" | grep -ciE 'failed to connect to bridge|cannot connect to bridge')
+  if [ "$n" -gt 0 ]; then
+    last=$(printf '%s\n' "$1" | grep -iE 'failed to connect to bridge|cannot connect to bridge' | tail -1 | grep -oE 'err(or)?="[^"]*"' | head -1 | cut -c1-200)
+    chk_warn "$n failed connection(s) to the bridges ($CHK_BRIDGE) in the last hour" \
+"journalctl -u $SDM_UNIT --since -1h --no-pager | grep -i bridge | tail -20
+allow outbound TCP from this host to $CHK_BRIDGE (direct; HTTPS_PROXY is not used for the tunnels)"
+    [ -z "$last" ] || note "last: ${last//[[:cntrl:]]/?}"
+  else ok "no failed connections to the bridges ($CHK_BRIDGE) in the last hour"; fi
 }
 
 # ---------------------------------------------------------------- 5 delinea
@@ -733,12 +850,7 @@ chk_delinea() {
     fi
     CHK_WPROXY=""; chk_dl_live
   else info "live authentication skipped; set KIT_DELINEA_LIVE=yes and a trusted KIT_DELINEA_SERVER_URL to enable"; fi
-  if [ -n "${KIT_RDP_HOST:-}" ]; then
-    local rh rp
-    rh=${KIT_RDP_HOST%%:*}; rp=${KIT_RDP_HOST##*:}; [ "$rp" = "$KIT_RDP_HOST" ] && rp=3389
-    if kit_tcp_ok "$rh" "$rp"; then ok "RDP target $rh:$rp is reachable (TCP) from this worker"
-    else chk_fail "RDP target $rh:$rp is NOT reachable (TCP) from this worker" "allow tcp/$rp from this worker to $rh (Windows firewall / security group)"; fi
-  fi
+  [ -n "${KIT_RDP_HOST:-}" ] && chk_target "RDP target" "$KIT_RDP_HOST" 3389
   info "the worker caches fetched credentials for up to 12h per user login; saving the resource, or sdm logout + sdm login, clears it"
   CHK_SPW=""; CHK_TOKEN=""; CHK_VAL_PASS=""; CHK_WANT=""
 }
@@ -988,6 +1100,137 @@ chk_dl_compare() {
 }
 
 # ---------------------------------------------------------------- 6 report
+# ---------------------------------------------------------------- 6 resources
+# Network connectivity only: can this host resolve a resource's name and open a TCP
+# connection to it? It never logs in, sends nothing but an SSH greeting read on port
+# 22, uses no credentials, and cannot test StrongDM's own routing to the resource.
+chk_resources() {
+  local t n=0 max=20
+  local -a list=()
+  kit_section "6. Resource reachability (network connectivity only: DNS and TCP)"
+  info "tests whether this host can resolve a resource's name and open a TCP connection to its port."
+  note "It does not log in, check credentials, or connect through StrongDM: a pass means the network path is open, nothing more."
+  if [ -n "$(kit_trim "${KIT_TARGETS:-}")" ]; then
+    read -r -a list <<<"${KIT_TARGETS//,/ }"
+    info "resources: using \$KIT_TARGETS from the environment"
+    if [ ${#list[@]} -gt $max ]; then info "testing the first $max of ${#list[@]}"; list=("${list[@]:0:$max}"); fi
+    for t in "${list[@]}"; do chk_target resource "$t" ""; done
+    return 0
+  fi
+  if kit_noninteractive; then
+    info "no resources tested (export KIT_TARGETS='db.internal:5432 10.0.0.5:22' to test some)"; return 0; fi
+  while [ $n -lt $max ]; do
+    t=""; kit_ask t "Resource to test for network connectivity, host:port (Enter to finish)" ""
+    t=$(kit_trim "$t"); [ -n "$t" ] || break
+    chk_target resource "$t" ""; n=$((n+1))
+  done
+  [ $n = 0 ] && info "no resources tested (Enter skips; or export KIT_TARGETS='db.internal:5432 10.0.0.5:22')"
+  return 0
+}
+
+# chk_target LABEL TEXT [DEFAULT_PORT] : resolve, then TCP to every address; one
+# result line, and one entry in report.resource_connectivity.
+chk_target() {
+  local label=$1 raw=$2 dport=${3:-} a host="" port="" ips ip safe res n=0 nok=0 det="" why="" fix="" first="" ferr=""
+  local banner="" addrs="" j p6='^\[([0-9A-Fa-f:.]+)\](:([0-9]{1,5}))?$' pn='^([A-Za-z0-9._-]+)(:([0-9]{1,5}))?$'
+  local ip4='^[0-9]{1,3}(\.[0-9]{1,3}){3}$'
+  safe=$(printf '%s' "$raw" | tr -d '[:cntrl:]' | cut -c1-200)
+  a=$(kit_trim "$safe"); a=${a#*://}; a=${a%%/*}
+  if [[ $a =~ $p6 || $a =~ $pn ]]; then host=${BASH_REMATCH[1]}; port=${BASH_REMATCH[3]:-$dport}; fi
+  [ -n "$port" ] && port=$((10#$port))
+  if [ -z "$host" ] || [ -z "$port" ] || [ "$port" -lt 1 ] || [ "$port" -gt 65535 ]; then
+    chk_warn "$label '$safe' is not host:port, so it was not tested" \
+        "give it as host:port, e.g. db.internal:5432, 10.0.0.5:22 or [fd00::5]:22"
+    chk_json_str "$safe"; CHK_RES_J+=("{\"target\":$CHK_J,\"host\":null,\"port\":null,\"result\":\"invalid\",\"addresses\":[],\"ssh_banner\":null}")
+    return 0
+  fi
+  if [[ $host =~ $ip4 || $host == *:* ]]; then ips=$host
+  elif kit_have getent; then
+    ips=$(getent ahosts "$host" 2>/dev/null </dev/null | awk '!s[$1]++ {print $1}' | head -8 | tr '\n' ' '); ips=${ips% }
+    if [ -z "$ips" ]; then
+      chk_fail "$label $host does not resolve from this host (DNS), so nothing was connected to" \
+          "getent ahosts $host      # the worker uses this host's /etc/hosts and DNS servers (/etc/resolv.conf)
+for a private zone: this host's DNS server must serve it (e.g. a Route 53 private hosted zone associated with this VPC)"
+      chk_json_str "$safe"; j="{\"target\":$CHK_J"; chk_json_str "$host"
+      CHK_RES_J+=("$j,\"host\":$CHK_J,\"port\":$port,\"result\":\"unresolved\",\"addresses\":[],\"ssh_banner\":null}")
+      return 0
+    fi
+    ok "DNS $host -> $ips"
+  else ips=$host; info "getent is not installed: $host is resolved by the connection itself"; fi
+  for ip in $ips; do
+    n=$((n+1)); chk_tcp_probe "$ip" "$port"
+    chk_json_str "$ip"; j="{\"address\":$CHK_J,\"tcp\":\"$CHK_TP\",\"connect_ms\":${CHK_TP_MS:-null}}"; addrs+=",$j"
+    if [ "$CHK_TP" = open ]; then nok=$((nok+1)); det+=", $ip open (${CHK_TP_MS:-?} ms)"
+    else det+=", $ip $CHK_TP"; [ -z "$first" ] && { first=$CHK_TP; ferr=$CHK_TP_ERR; }; fi
+  done
+  det=${det#, }
+  if [ "$nok" -gt 0 ] && [ "$port" = 22 ]; then chk_ssh_banner "$host" "$port"; banner=$CHK_SSH; fi
+  case $first in
+    refused) why="refused: the host answered, but nothing listens on port $port there (or its host firewall rejects the connection)"
+             fix="check that the service runs and listens on $port on $host (ss -ltn on the resource), and that its host firewall allows this worker";;
+    timeout) why="no answer within 5 s: a security group, network ACL or firewall drops the traffic, or the host is down"
+             fix="allow inbound tcp/$port to $host from this worker ($(chk_local_addrs | grep -v -e '^127\.' -e '^::1$' | head -1)): security group, network ACL, host firewall";;
+    no_route) why="no route from this host to it"
+             fix="ip route get ${ips%% *}      # check the routes from this host: route tables, VPC peering, transit gateway, VPN";;
+    *) why="the connection failed (${ferr:-unknown error})"; fix="check the network path from this worker to $host:$port";;
+  esac
+  if [ "$nok" = "$n" ]; then
+    res=reachable; ok "$label $host:$port accepts TCP connections from this host ($det)"
+    if [ "$port" = 22 ]; then
+      if [ -n "$banner" ]; then note "it greets as an SSH server: $banner"
+      else chk_warn "$label $host:22 accepts TCP, but sent no SSH greeting within 3 s: something other than an SSH server may be answering" \
+          "check what listens on port 22 on $host; a load balancer with no healthy targets also accepts and stays silent"; fi
+    fi
+  elif [ "$nok" -gt 0 ]; then
+    res=partly_reachable
+    chk_warn "$label $host:$port: $nok of $n addresses accept TCP from this host ($det); for the others the first problem is $why" \
+        "a connection that tries a failing address first can be slow or fail: fix the network path to those addresses, or remove them from DNS
+$fix"
+  else
+    res=unreachable
+    [ "$n" -gt 1 ] && why+=" ($det)"
+    chk_fail "$label $host:$port is NOT reachable (TCP) from this host: $why" "$fix"
+  fi
+  chk_json_str "$safe"; j="{\"target\":$CHK_J"; chk_json_str "$host"; j+=",\"host\":$CHK_J,\"port\":$port,\"result\":\"$res\""
+  chk_json_opt "$banner"; CHK_RES_J+=("$j,\"addresses\":[${addrs#,}],\"ssh_banner\":$CHK_J}")
+  return 0
+}
+
+# chk_tcp_probe ADDRESS PORT -> CHK_TP open|refused|timeout|no_route|error, CHK_TP_MS (open
+# only, when date has nanoseconds), CHK_TP_ERR (the OS reason). The socket closes at once.
+chk_tcp_probe() {
+  local out rc
+  CHK_TP=error; CHK_TP_MS=""; CHK_TP_ERR=""
+  if kit_have timeout; then
+    out=$(LC_ALL=C timeout 5 bash -c 's=$(date +%s%N); exec 3<>"/dev/tcp/$1/$2" || exit 3; e=$(date +%s%N)
+          [[ $s$e == *[!0-9]* ]] || echo "__MS__ $(( (e - s) / 1000000 ))"' _ "$1" "$2" 2>&1 </dev/null); rc=$?
+  else
+    out=$(LC_ALL=C bash -c 'exec 3<>"/dev/tcp/$1/$2" || exit 3' _ "$1" "$2" 2>&1 </dev/null); rc=$?
+  fi
+  case $rc in
+    0) CHK_TP=open; CHK_TP_MS=$(printf '%s\n' "$out" | sed -n 's/^__MS__ //p' | head -1); return 0;;
+    124) CHK_TP=timeout; return 0;;
+  esac
+  CHK_TP_ERR=$(printf '%s\n' "$out" | grep -v '^__MS__' | tail -1 | sed 's/^.*: //' | tr -d '[:cntrl:]' | cut -c1-120)
+  case $CHK_TP_ERR in
+    *[Rr]efused*) CHK_TP=refused;;
+    *[Nn]o\ route*|*[Uu]nreachable*) CHK_TP=no_route;;
+    *[Tt]imed\ out*) CHK_TP=timeout;;
+  esac
+  return 0
+}
+
+# chk_ssh_banner HOST PORT -> CHK_SSH, the server's SSH identification line (read within 3 s), or empty.
+chk_ssh_banner() {
+  local l
+  CHK_SSH=""
+  kit_have timeout || return 0
+  l=$(LC_ALL=C timeout 5 bash -c 'exec 3<>"/dev/tcp/$1/$2" || exit 1; IFS= read -r -t 3 l <&3 && printf "%s" "$l"' _ "$1" "$2" 2>/dev/null </dev/null)
+  l=$(printf '%s' "$l" | tr -d '[:cntrl:]' | cut -c1-120)
+  [[ $l == SSH-* ]] && CHK_SSH=$l
+  return 0
+}
+
 chk_report() {
   local i n=0 sev shown=0 max=10 line
   [ ${#CHK_PROBS[@]} -gt 0 ] || { printf '\n'; ok "no problems found"; return 0; }
@@ -1060,6 +1303,21 @@ chk_json_opt() { if [ -n "$1" ]; then chk_json_str "$1"; else CHK_J=null; fi; } 
 
 # chk_json_report RC [aborted] -> the document on fd 6 (the original stdout); sets CHK_JSON_MSG.
 # Findings are the WARN/FAIL lines in the order they were found, each with its fix lines.
+# report.worker_role is always present: "standard", "bridge" or "bridged_proxy" from
+# SDM_BRIDGE, and null iff neither a worker process nor its environment file was found.
+# report.health_check is always present: null iff SDM_ORCHESTRATOR_PROBES is unset, else
+# {"address": the setting, "liveness": "ok" | "failed" | "not_checked"}; not_checked
+# when the worker is not running, curl is missing, the setting cannot be parsed, or the
+# check stopped before it got there.
+# report.resource_connectivity is always present: one entry per resource tested (KIT_TARGETS,
+# the prompt, KIT_RDP_HOST), [] when none. It reports network reachability only (DNS + TCP).
+# Each entry: target (as given); host and port, null iff result is "invalid"; result
+# "reachable" (every address accepts TCP) | "partly_reachable" | "unreachable" |
+# "unresolved" (no address from DNS) | "invalid" (not host:port); addresses, [] iff result
+# is "unresolved" or "invalid", each {address, tcp: "open" | "refused" | "timeout" |
+# "no_route" | "error", connect_ms: integer iff tcp is "open" and date can measure it, else
+# null}; ssh_banner, a string iff port is 22, an address accepted TCP and the server sent a
+# line starting "SSH-" within 3 s, else null.
 chk_json_report() {
   local rc=$1 aborted=${2:-} i line res=pass first="" f="" r="" fx m v h code rem
   local -a lines
@@ -1097,6 +1355,11 @@ chk_json_report() {
   j+=',"counts":{"ok":'$KIT_PASS',"warn":'$KIT_WARN',"fail":'$KIT_FAIL'}'
   chk_json_opt "$CHK_VERSION"; j+=',"sdm":{"installed":'$CHK_J
   chk_json_opt "$CHK_LATEST"; j+=',"latest":'$CHK_J; chk_json_opt "$CHK_AUTOUPDATE"; j+=',"auto_update":'$CHK_J'}'
+  chk_json_opt "${CHK_ROLE:-}"; j+=',"worker_role":'$CHK_J
+  if [ -n "${CHK_PROBES:-}" ]; then
+    chk_json_str "$CHK_PROBES"; j+=',"health_check":{"address":'$CHK_J',"liveness":"'${CHK_LIVENESS:-not_checked}'"}'
+  else j+=',"health_check":null'; fi
+  local rj; rj=$(IFS=,; printf '%s' "${CHK_RES_J[*]}"); j+=',"resource_connectivity":['$rj']'
   chk_json_opt "${KIT_LOG_FILE:-}"; j+=',"findings":['${f#,}'],"transcript":'$CHK_J'}}'
   printf '%s\n' "$j" >&6
   CHK_JSON_DONE=1
@@ -1134,6 +1397,7 @@ mode_check() {
   chk_advertised
   chk_logs
   chk_delinea
+  chk_resources
   kit_summary || rc=$KIT_EXIT_FAIL
   chk_report
   if [ "$CHK_JSON" = 1 ]; then

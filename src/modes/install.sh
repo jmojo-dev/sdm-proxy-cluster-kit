@@ -16,6 +16,7 @@
 # @env DELINEA_PASSWORD  Delinea Secret Server password, sealed into the node secret store (never printed)
 # @env DELINEA_SERVER_URL  Optional Delinea server URL written to /etc/sysconfig/sdm-worker (blank = configured on the secret store in the Admin UI)
 # @env SDM_BIND_ADDRESS  Worker listen address, host:port or :port (default :443 for a new worker, or the existing worker's address; skips the "how will clients reach this worker" question)
+# @env SDM_ORCHESTRATOR_PROBES  Load balancer health check, :port (1024-65535, not the listen port) serving GET /liveness; none = off. Default: kept; a new worker behind a load balancer is asked (:9090)
 # @env KIT_ASSUME_YES  1 = accept the install summary and other yes/no confirmations when non-interactive
 # @env KIT_BACKUP_CERT  Path to a root-protected PEM encryption certificate for foreign-install backups; keep the private key offline
 # @env KIT_REPLACE  yes = allow replacing a foreign StrongDM install when non-interactive (instead of typing REPLACE)
@@ -167,6 +168,34 @@ Or run this kit on the VM / host itself."
   ok "architecture: $INST_ARCH"
   INST_SELINUX=$(kit_selinux_mode)
   info "SELinux: ${INST_SELINUX:-Disabled}"
+  inst_refuse_bridge
+}
+
+# The kit installs standard proxy workers only. A bridge or bridged proxy worker
+# here would lose SDM_BRIDGE on replacement (only proxy and Delinea settings
+# carry over), or fail the readiness wait on repair (a bridge never logs
+# "initial authsync complete"). Either way the cluster breaks while the control
+# plane still accepts the worker, so stop before asking for anything.
+inst_refuse_bridge() {
+  local found=() line where v list=""
+  [ -z "${SDM_BRIDGE:-}" ] || found+=("$(kit_bridge_hit "your shell" "$SDM_BRIDGE")")
+  while IFS= read -r line; do [ -z "$line" ] || found+=("$line"); done < <(kit_bridge_scan)
+  [ ${#found[@]} -gt 0 ] || { ok "no bridge or bridged proxy worker settings (SDM_BRIDGE) on this host"; return 0; }
+  for line in "${found[@]}"; do
+    where=${line%%|*}; v=${line#*|}
+    list+=$'\n'"  $where: SDM_BRIDGE=$v, a $(kit_bridge_role_text "$v")"
+  done
+  kit_die $KIT_EXIT_PRECOND "This host is set up for a bridged proxy cluster, which the kit does not install or repair." \
+"Found:$list
+SDM_BRIDGE=local makes a bridge worker; SDM_BRIDGE=host:port makes a bridged proxy worker that listens on
+nothing and dials out to the bridges. The kit would drop or mishandle that setting and turn this host into a
+standard worker: a bridge would stop pairing clients with the workers inside your network, and an inside
+worker would wait for clients that cannot reach it. The control plane would still accept it, so the install
+would look successful while the cluster stopped carrying traffic. Nothing has been changed." \
+"Keep managing this worker with sdm (sdm install --worker --bridge ...).
+Run this kit's check (menu 3) to diagnose it; it understands both roles.
+To turn this host into a standard worker on purpose, remove SDM_BRIDGE from the places above
+(and unset it in your shell), then re-run install."
 }
 
 # ============================================================================
@@ -293,6 +322,7 @@ inst_collect() {
   [[ $INST_BIND =~ ^[^[:space:]]*:[0-9]+$ ]] || kit_die $KIT_EXIT_USAGE "SDM_BIND_ADDRESS '$INST_BIND' is not host:port or :port." "" "export SDM_BIND_ADDRESS=:443"
   local port; port=$(inst_bind_port "$INST_BIND")
   { [ "$port" -ge 1 ] && [ "$port" -le 65535 ]; } 2>/dev/null || kit_die $KIT_EXIT_USAGE "Port $port is out of range." "" "export SDM_BIND_ADDRESS=:443"
+  inst_collect_probes "$port"
 
   # Summary (shapes only, never values).
   kit_section "Please confirm"
@@ -312,8 +342,15 @@ inst_collect() {
   case $INST_REACH in
     direct) printf '    %-26s %s\n' "Advertised Address to set" "this host's DNS name:$port  (Admin UI > Networking > Proxy Clusters)";;
     lb)     printf '    %-26s %s\n' "Advertised Address to set" "the load balancer's DNS name and listener port, not this host"
-            note "point the load balancer's target group and TCP health check at port $port on each worker";;
+            if [ -n "$INST_PROBES" ]; then note "load balancer: TCP target group on port $port, HTTP health check on port ${INST_PROBES##*:} path /liveness (healthy = 200)"
+            else note "point the load balancer's target group and TCP health check at port $port on each worker"; fi;;
   esac
+  if [ -n "$INST_PROBES" ]; then
+    printf '    %-26s %s\n' "health check" "HTTP port ${INST_PROBES##*:}, GET /liveness  (SDM_ORCHESTRATOR_PROBES=$INST_PROBES)"
+  elif [ -n "$INST_PROBES_CUR" ]; then
+    printf '    %-26s %s\n' "health check" "turned off (was SDM_ORCHESTRATOR_PROBES=$INST_PROBES_CUR)"
+  fi
+  [ "$INST_PROBES" = "$INST_PROBES_CUR" ] || [ ! -e "$SDM_SYSCONFIG" ] || note "changing the health check restarts the worker; its active sessions drop"
   if [ "$INST_DELINEA" = yes ]; then
     if [ "$INST_KEEP_DELINEA" = 1 ]; then
       info "Keeping existing sealed Delinea credentials. Use KIT_ROTATE_DELINEA=yes to apply new values."
@@ -343,6 +380,43 @@ inst_collect() {
     kit_die $KIT_EXIT_USAGE "Non-interactive install needs explicit consent." "There is no terminal to confirm the summary above on." "export KIT_ASSUME_YES=1 and re-run"
   fi
   kit_confirm "Proceed with these settings?" y || inst_abort
+}
+
+# inst_collect_probes LISTEN_PORT -> INST_PROBES (address to write, "" = none) and
+# INST_PROBES_CUR (the worker's current setting).
+# SDM_ORCHESTRATOR_PROBES makes the worker serve GET /liveness over HTTP. It
+# answers 200 from the moment the process starts, so it shows the worker is up,
+# not that it has authenticated. Its value is at update time: when StrongDM
+# restarts a worker for an update in the maintenance window, the worker keeps
+# answering for about 90 s, stops answering, then drains for another 90 s, so a
+# load balancer moves new clients away before it exits (timed for AWS NLB health
+# checks 30 s apart). A plain TCP check on the listen port fails only when the
+# port closes. A new worker behind a load balancer is asked; any other run keeps
+# the current setting unless the environment says otherwise.
+INST_PROBES_DEFAULT=":9090"
+inst_collect_probes() {
+  local lport=$1 v p src
+  INST_PROBES_CUR=$(inst_strip_quotes "$(kit_envfile_get "$SDM_SYSCONFIG" SDM_ORCHESTRATOR_PROBES 2>/dev/null)")
+  v=$(kit_trim "${SDM_ORCHESTRATOR_PROBES:-}")
+  if [ -z "$v" ] && [ -z "$INST_PROBES_CUR" ] && [ "$INST_REACH" = lb ] && ! kit_noninteractive; then
+    note "An HTTP health check lets the load balancer stop sending new clients to this worker about 90 s"
+    note "before a StrongDM update restarts it, instead of when its port closes."
+    kit_confirm "Serve an HTTP health check (GET /liveness) for the load balancer on port ${INST_PROBES_DEFAULT#:}?" y && v=$INST_PROBES_DEFAULT
+  fi
+  case $v in
+    "") INST_PROBES=$INST_PROBES_CUR; src="SDM_ORCHESTRATOR_PROBES in $SDM_SYSCONFIG";;
+    none|NONE|off|OFF) INST_PROBES=""; return 0;;
+    *) INST_PROBES=$v; src="SDM_ORCHESTRATOR_PROBES";;
+  esac
+  [ -n "$INST_PROBES" ] || return 0
+  [[ $INST_PROBES =~ ^[^[:space:][:cntrl:]]*:[0-9]{1,5}$ ]] || kit_die $KIT_EXIT_USAGE "$src '${INST_PROBES//[[:cntrl:]]/?}' is not host:port or :port." "" \
+    "export SDM_ORCHESTRATOR_PROBES=:9090      # or none to turn the health check off"
+  p=$((10#${INST_PROBES##*:}))
+  { [ "$p" -ge 1024 ] && [ "$p" -le 65535 ]; } || kit_die $KIT_EXIT_USAGE "Health check port $p ($src) is out of range." \
+    "Use a port from 1024 to 65535. Only the worker's listen port gets the capability to bind below 1024." "export SDM_ORCHESTRATOR_PROBES=:9090"
+  [ "$p" != "$lport" ] || kit_die $KIT_EXIT_USAGE "Health check port $p ($src) is the worker's listen port." \
+    "The health check needs a port of its own." "export SDM_ORCHESTRATOR_PROBES=:9090"
+  return 0
 }
 
 # inst_clean_secret VAR label trim|keep : reject CR/LF, optionally trim, warn on oddities (no values shown).
@@ -623,6 +697,8 @@ inst_health() {
   ab=$(inst_strip_quotes "$(kit_envfile_get "$SDM_SYSCONFIG" SDM_BIND_ADDRESS)"); ab=${ab:-$SDM_BUILTIN_BIND}
   [ "$ab" = "$INST_BIND" ] || INST_REINSTALL+=("bind address changes from $ab to $INST_BIND")
   [ "$(kit_envfile_get "$SDM_SYSCONFIG" SDM_LOG_OUTPUT)" = stdout ] || INST_REPAIRS+=("SDM_LOG_OUTPUT=stdout missing from $SDM_SYSCONFIG")
+  [ "${INST_PROBES:-}" = "${INST_PROBES_CUR:-}" ] ||
+    INST_REPAIRS+=("health check (SDM_ORCHESTRATOR_PROBES) changes from ${INST_PROBES_CUR:-none} to ${INST_PROBES:-none}")
 
   # Keys: sealed (names only) or plaintext fallback.
   if [ -x "$SDM_BIN" ] && ! inst_sealed_keys; then
@@ -700,6 +776,15 @@ inst_report_and_decide() {
       "The worker listens on $INST_BIND and would fail to start." \
 "ss -ltnp 'sport = :$port'          # see who owns it
 stop that program, or re-run and choose a custom port (or export SDM_BIND_ADDRESS=:8443)"
+  fi
+  # A new health check port must be free of anything but sdm (a worker being replaced frees its own).
+  local hp=${INST_PROBES##*:}
+  if [ -n "${INST_PROBES:-}" ] && [ "$INST_PROBES" != "${INST_PROBES_CUR:-}" ] && kit_have ss &&
+     [ -n "$(ss -ltnpH "sport = :$hp" 2>/dev/null | grep -v 'users:(("sdm"')" ]; then
+    kit_die $KIT_EXIT_PRECOND "Port $hp, chosen for the health check, is already in use." \
+      "The worker would fail to start: it binds SDM_ORCHESTRATOR_PROBES=$INST_PROBES before anything else." \
+"ss -ltnp 'sport = :$hp'          # see who owns it
+re-run with another port: export SDM_ORCHESTRATOR_PROBES=:9091"
   fi
 
   # Decide what to do.
@@ -1420,6 +1505,14 @@ inst_envfile() {
     [ -z "$(inst_proxy_userinfo "$INST_PROXY_URL")" ] ||
       note "the proxy credentials are stored in plaintext in $SDM_SYSCONFIG (root only, mode 0600)"
   fi
+  if [ -n "${INST_PROBES:-}" ]; then
+    inst_env_put SDM_ORCHESTRATOR_PROBES "$INST_PROBES"
+    ok "SDM_ORCHESTRATOR_PROBES=$INST_PROBES (HTTP health check for the load balancer)"
+  elif kit_envfile_has "$SDM_SYSCONFIG" SDM_ORCHESTRATOR_PROBES; then
+    inst_mark_pending
+    kit_envfile_unset "$SDM_SYSCONFIG" SDM_ORCHESTRATOR_PROBES || inst_failed "Cannot remove SDM_ORCHESTRATOR_PROBES."
+    ok "removed SDM_ORCHESTRATOR_PROBES (health check turned off)"
+  fi
   if [ -n "${INST_CA_STAGED:-}" ]; then
     if [ "$(sha256sum < "$INST_CA_STAGED")" != "$({ sha256sum < "$INST_CA_FILE"; } 2>/dev/null)" ]; then
       [ ! -L "$INST_CA_DIR" ] && install -d -m 0755 -o root -g root "$INST_CA_DIR" && kit_trusted_dir "$INST_CA_DIR" ||
@@ -1578,6 +1671,10 @@ inst_start_failed() {
     why="systemd could not execute $SDM_BIN (203/EXEC): SELinux label or a noexec mount."
     fix="ls -Z $SDM_BIN; inspect the host SELinux policy and mount options
 findmnt -T $SDM_BIN -o TARGET,OPTIONS     # must not be noexec"
+  elif [[ $j == *"cannot bind port for orchestrator probes"* ]]; then
+    why="The health check port ${INST_PROBES:-} is already in use, so the worker cannot start."
+    fix="ss -ltnp 'sport = :${INST_PROBES##*:}'      # find the other program
+stop it, or re-run with export SDM_ORCHESTRATOR_PROBES=:9091 (or none)"
   elif [[ $j == *"address already in use"* || $j == *"cannot bind"* ]]; then
     why="Port $port is already in use, so the worker cannot listen on $INST_BIND."
     fix="ss -ltnp 'sport = :$port'      # find the other program
@@ -1614,6 +1711,21 @@ run this kit again and choose 2 (debug) for verbose logs"
   kit_die $KIT_EXIT_FAIL "$what" "$why" "$fix"
 }
 
+# The worker serves the health check from process start, so it answers by now.
+inst_liveness() {
+  [ -n "${INST_PROBES:-}" ] || return 0
+  local h=${INST_PROBES%:*} p=${INST_PROBES##*:} code="" i
+  case $h in ""|0.0.0.0) h=127.0.0.1;; esac
+  for i in 1 2 3 4 5; do
+    code=$(curl -q -s -o /dev/null -w '%{http_code}' --noproxy '*' --max-time 3 "http://$h:$p/liveness" 2>/dev/null </dev/null)
+    [ "$code" = 200 ] && break
+    sleep 1
+  done
+  if [ "$code" = 200 ]; then ok "health check http://$h:$p/liveness answers 200"; return 0; fi
+  warn "health check http://$h:$p/liveness answered ${code/#000/nothing} instead of 200: a load balancer will mark this worker unhealthy"
+  note "journalctl -u $SDM_UNIT -n 50 --no-pager | grep -i probes"
+}
+
 # ============================================================================
 # STEP 12: no secret left behind
 # ============================================================================
@@ -1642,15 +1754,18 @@ inst_verify_scrub() {
 # ============================================================================
 inst_final() {
   kit_step 13 $INST_TOTAL "Summary"
-  local port ver st en sealed fw="" proxy ca
+  local port ver st en sealed fw="" proxy ca fp fports
   port=$(inst_bind_port "$INST_BIND")
+  fports=$port; [ -z "${INST_PROBES:-}" ] || fports+=" ${INST_PROBES##*:}"
   ver=$(inst_installed_version); st=$(kit_unit_prop "$SDM_UNIT" ActiveState); en=$(systemctl is-enabled "$SDM_UNIT" 2>/dev/null </dev/null)
   inst_sealed_keys >/dev/null 2>&1; sealed=$(kit_trim "${INST_SEALED_KEYS:-}")
-  if kit_have firewall-cmd && [ "$(firewall-cmd --state 2>/dev/null)" = running ]; then
-    firewall-cmd --query-port="$port/tcp" >/dev/null 2>&1 || fw="firewall-cmd --permanent --add-port=$port/tcp && firewall-cmd --reload"
-  elif kit_have ufw && ufw status 2>/dev/null | grep -q '^Status: active'; then
-    ufw status 2>/dev/null | grep -qE "^$port(/tcp)?[[:space:]]" || fw="ufw allow $port/tcp"
-  fi
+  for fp in $fports; do
+    if kit_have firewall-cmd && [ "$(firewall-cmd --state 2>/dev/null)" = running ]; then
+      firewall-cmd --query-port="$fp/tcp" >/dev/null 2>&1 || fw+="${fw:+$'\n'}firewall-cmd --permanent --add-port=$fp/tcp && firewall-cmd --reload"
+    elif kit_have ufw && ufw status 2>/dev/null | grep -q '^Status: active'; then
+      ufw status 2>/dev/null | grep -qE "^$fp(/tcp)?[[:space:]]" || fw+="${fw:+$'\n'}ufw allow $fp/tcp"
+    fi
+  done
   printf '\n%s+----------------------------------------------------------------------+%s\n' "$C_ACC" "$C_RST"
   printf '%s|%s %s%-68s%s\n' "$C_ACC" "$C_RST" "$C_HEAD" "Proxy cluster worker installed" "$C_RST"
   printf '%s|%s %-20s %s\n' "$C_ACC" "$C_RST" "result" "$INST_CLASS -> $([ "$INST_DO_INSTALL" = 1 ] && echo installed || echo kept/repaired)"
@@ -1659,6 +1774,7 @@ inst_final() {
   printf '%s|%s %-20s %s\n' "$C_ACC" "$C_RST" "binary" "$SDM_BIN ${ver:-?}"
   printf '%s|%s %-20s %s\n' "$C_ACC" "$C_RST" "unit" "$SDM_UNIT: $st, ${en:-?}"
   printf '%s|%s %-20s %s\n' "$C_ACC" "$C_RST" "region / bind" "$SDM_APP_DOMAIN / $INST_BIND"
+  [ -z "${INST_PROBES:-}" ] || printf '%s|%s %-20s %s\n' "$C_ACC" "$C_RST" "health check" "HTTP :${INST_PROBES##*:}/liveness"
   printf '%s|%s %-20s %s\n' "$C_ACC" "$C_RST" "sealed keys" "${sealed:-none}"
   [ "${INST_ROTATE_KEYS:-0}" = 0 ] ||
     printf '%s|%s %-20s %s\n' "$C_ACC" "$C_RST" "cluster key" "rotated; delete the old key once every worker in the cluster uses the new one"
@@ -1671,8 +1787,8 @@ inst_final() {
   printf '%s|%s %-20s %s\n' "$C_ACC" "$C_RST" "verify" "run this kit again and choose 3 to verify"
   printf '%s+----------------------------------------------------------------------+%s\n' "$C_ACC" "$C_RST"
   if [ -n "$fw" ]; then
-    warn "the host firewall is active and port $port/tcp is not open; clients cannot reach this worker"
-    note "$fw"
+    warn "the host firewall is active and does not open every port this worker needs ($fports/tcp); clients or the load balancer cannot reach it"
+    while IFS= read -r fp; do note "$fp"; done <<<"$fw"
   fi
   kit_summary
 }
@@ -1731,6 +1847,7 @@ mode_install() {
   inst_replacement_validate_worker
   if [ "${INST_ROTATE_KEYS:-0}" = 1 ]; then inst_rotation_activate; else inst_start; fi
   inst_rotation_finish
+  inst_liveness
   inst_verify_scrub || inst_failed "A plaintext credential remains after installation."
   inst_replacement_commit
   inst_final

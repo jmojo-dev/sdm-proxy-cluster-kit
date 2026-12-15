@@ -16,11 +16,19 @@ Foreign replacement keeps the original files in root-only directories on their o
 
 Egress through an HTTPS proxy is written to the worker's environment file only after the operator agrees. Proxy credentials are never printed and stay in that root-only file, because the worker reads proxy settings only from its environment. A proxy CA joins the system CAs in a kit-owned bundle for the worker; the host trust store is left alone.
 
+The kit installs standard proxy workers only. Before collecting any input it looks for `SDM_BRIDGE` in the operator's shell, the `/etc/sysconfig/sdm*` files, StrongDM units and running StrongDM processes, and stops if it finds one: a replacement would drop the setting and a repair would wait for an authsync line a bridge never logs, both leaving a worker the control plane accepts but the cluster cannot use.
+
+An optional HTTP health check (`SDM_ORCHESTRATOR_PROBES`) is offered to new workers behind a load balancer and otherwise kept as configured. It answers from process start, so the kit treats it as a load balancer drain signal, not as proof of readiness; readiness still comes from the worker's own log lines.
+
 A changed cluster key is a rotation, not a re-install. The previous sealed file is kept until the new key authenticates. If it doesn't, the previous file is restored and verified again, and an interrupted rotation completes on the next run.
 
 ## Diagnostics
 
 Check mode inspects the worker and reports likely fixes. Live vault authentication requires an explicit choice and an independently supplied HTTPS destination. Temporary debug uses a runtime unit override and an independent systemd timer to restore the previous configuration after interruption. Debug restarts can interrupt sessions. The journal and kit transcripts may contain sensitive operational information.
+
+Check reads the worker's role from `SDM_BRIDGE` and checks what that role does: a bridge for its startup line and the tunnels its `bridge monitor` line reports, a bridged proxy worker for a direct TCP path to the bridges, which never uses `HTTPS_PROXY`.
+
+The resource test is labelled, in the output and the README, as a network connectivity check: it resolves the name and opens a TCP connection to each address, reading nothing but an SSH greeting on port 22, so a pass is never presented as proof that users can connect. The kit doesn't enumerate the cluster's resources, because the worker learns them from the control plane and doesn't expose them on the host; the operator names them.
 
 The Advertised Address test resolves and connects the way a client would, but runs from inside the network, so it reports a pass as necessary rather than sufficient. JSON output carries one document on stdout and keeps the human report on stderr, with the same exit codes as text output.
 

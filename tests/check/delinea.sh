@@ -91,7 +91,7 @@ elif prep_need script >/dev/null 2>&1; then
   printf 'SDM_HOME=/home/sdm/.sdm\nSDM_LOG_OUTPUT=stdout\n' > /etc/sysconfig/sdm-worker
   ck_worker SDM_HOME=/home/sdm/.sdm SDM_LOG_OUTPUT=stdout DELINEA_USERNAME=svc_sdm 'DELINEA_PASSWORD=S3cr&t +%x'
   # Inputs in prompt order: Advertised Address (skipped), URL, user path, password
-  # path, RDP host, working password. Wait for each prompt to appear before
+  # path, RDP host, working password, resource (none). Wait for each prompt to appear before
   # answering (fixed sleeps were flaky on slow images: centos:7's script(1)
   # dropped input sent before the prompt).
   : > "$O"
@@ -102,6 +102,7 @@ elif prep_need script >/dev/null 2>&1; then
     ck_wait 'Password secret path';                 printf '%s\n' '1234?key=Password'
     ck_wait 'RDP target host';                      printf '\n'
     ck_wait 'WORKS when typed';                      printf '%s\n' 'Tröp&Pa&ss'
+    ck_wait 'Resource to test for network';         printf '\n'
     sleep 3; } | \
     env KIT_MODE=check NO_COLOR=1 script -qfec "bash $CK_KIT" /dev/null > "$O" 2>&1
   t_has "7: compare explains the difference" "$O" "they match after trimming + HTML-unescaping"

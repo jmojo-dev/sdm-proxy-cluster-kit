@@ -52,19 +52,44 @@ bind_collect() { # SYSCONFIG_CONTENT(""=no env file) CHOICE(direct|lb|other|y|n)
   ( exec 2>&1
     SDM_SYSCONFIG=$(mktemp -u); [ -n "$1" ] && printf '%s\n' "$1" > "$SDM_SYSCONFIG"
     kit_noninteractive() { return 1; }
-    kit_confirm() { case $1 in *"Change the port"*) [ "$CHOICE" = y ];; *) return 0;; esac; }
+    kit_confirm() { echo "Q: $1"; case $1 in *"Change the port"*) [ "$CHOICE" = y ];; *"health check"*) [ "${PROBE_ANSWER:-y}" = y ];; *) return 0;; esac; }
     kit_pick() { [ -n "${!1:-}" ] && return 0; case $CHOICE in direct) printf -v "$1" '%s' "$3";; lb) printf -v "$1" '%s' "$4";; other) printf -v "$1" '%s' "$5";;
                  *) echo "unexpected menu: $2"; return 1;; esac; }
     kit_ask() { [ "$1" = port_in ] && printf -v port_in '%s' "$PORT"; }
     CHOICE=$2 PORT=$3 SDM_APP_DOMAIN=app.strongdm.com SDM_PROXY_CLUSTER_ACCESS_KEY=$ACC SDM_PROXY_CLUSTER_SECRET_KEY=$SEC KIT_DELINEA=no
-    inst_collect && printf 'BIND=%s\nREACH=%s\n' "$INST_BIND" "$INST_REACH"; rc=$?; rm -f "$SDM_SYSCONFIG"; exit $rc ) </dev/null
+    inst_collect && printf 'BIND=%s\nREACH=%s\nPROBES=%s\n' "$INST_BIND" "$INST_REACH" "$INST_PROBES"; rc=$?; rm -f "$SDM_SYSCONFIG"; exit $rc ) </dev/null
 }
 bind_of() { sed -n 's/^BIND=//p'; }
+probes_of() { sed -n 's/^PROBES=//p'; }
 out=$(bind_collect "" direct "");  t "direct clients -> :443" "$(bind_of <<<"$out")" :443
 has "direct summary names this host as the advertised address" "$out" "this host's DNS name:443"
 out=$(bind_collect "" lb "");      t "load balancer -> :8443" "$(bind_of <<<"$out")" :8443
 has "LB summary names the load balancer as the advertised address" "$out" "the load balancer's DNS name"
-has "LB summary points the health check at the worker port" "$out" "health check at port 8443"
+has "LB summary names the HTTP health check" "$out" "TCP target group on port 8443, HTTP health check on port 9090 path /liveness"
+t "LB worker gets the health check by default" "$(probes_of <<<"$out")" :9090
+out=$(PROBE_ANSWER=n bind_collect "" lb "")
+t "LB health check can be declined" "$(probes_of <<<"$out")" ""
+has "declined: summary points the TCP check at the worker port" "$out" "TCP health check at port 8443"
+out=$(bind_collect "" direct "")
+t "direct worker has no health check" "$(probes_of <<<"$out")" ""
+hasnt "direct worker is not asked about a health check" "$out" "Q: Serve an HTTP health check"
+out=$(bind_collect "SDM_BIND_ADDRESS=:8443
+SDM_ORCHESTRATOR_PROBES=:9191" n "")
+t "existing health check kept" "$(probes_of <<<"$out")" :9191
+hasnt "existing worker is not asked about a health check" "$out" "Q: Serve an HTTP health check"
+out=$(SDM_ORCHESTRATOR_PROBES=none bind_collect "SDM_BIND_ADDRESS=:8443
+SDM_ORCHESTRATOR_PROBES=:9191" n "")
+t "none turns the health check off" "$(probes_of <<<"$out")" ""
+has "turning it off is shown" "$out" "turned off (was SDM_ORCHESTRATOR_PROBES=:9191)"
+has "turning it off warns about the restart" "$out" "changing the health check restarts the worker"
+out=$(SDM_ORCHESTRATOR_PROBES=:9292 bind_collect "SDM_BIND_ADDRESS=:8443" n "")
+t "env turns the health check on for an existing worker" "$(probes_of <<<"$out")" :9292
+out=$(SDM_ORCHESTRATOR_PROBES=:80 bind_collect "" lb ""); t "privileged health check port -> 2" "$?" 2; has "low port msg" "$out" "1024 to 65535"
+out=$(SDM_ORCHESTRATOR_PROBES=:8443 bind_collect "" lb ""); t "health check on the listen port -> 2" "$?" 2; has "same port msg" "$out" "is the worker's listen port"
+out=$(SDM_ORCHESTRATOR_PROBES=9090 bind_collect "" lb ""); t "health check without colon -> 2" "$?" 2
+out=$(bind_collect "SDM_BIND_ADDRESS=:8443
+SDM_ORCHESTRATOR_PROBES=:8443" n ""); t "existing health check on the listen port -> 2" "$?" 2
+has "names where the bad value came from" "$out" "SDM_ORCHESTRATOR_PROBES in "
 t "another port answer is used" "$(bind_collect "" other " 9443 " | bind_of)" :9443
 t "existing worker keeps its port" "$(bind_collect "SDM_BIND_ADDRESS=:8443" n "" | bind_of)" :8443
 t "existing worker with no bind keeps sdm's built-in port" "$(bind_collect "SDM_LOG_OUTPUT=stdout" n "" | bind_of)" :8443
@@ -74,6 +99,38 @@ out=$(bind_collect "" other "eighty"); t "non-numeric custom port -> 2" "$?" 2; 
 out=$(bind_collect "" other "70000"); t "out-of-range custom port -> 2" "$?" 2
 out=$(SDM_SYSCONFIG=/nonexistent SDM_APP_DOMAIN=app.strongdm.com SDM_PROXY_CLUSTER_ACCESS_KEY=$ACC SDM_PROXY_CLUSTER_SECRET_KEY=$SEC KIT_ASSUME_YES=1 run_collect)
 has "non-interactive default bind :443" "$out" ":443"
+
+# ---- 1d. a host set up for a bridged proxy cluster is refused before any input
+guard() { ( exec 2>&1; inst_refuse_bridge ) </dev/null; }
+mkdir -p /etc/sysconfig; gb=""; [ -e /etc/sysconfig/sdm-worker ] && { gb=$(mktemp); cp -p /etc/sysconfig/sdm-worker "$gb"; }
+rm -f /etc/sysconfig/sdm-worker
+out=$(env -u SDM_BRIDGE bash -c '. /kit/src/lib/common.sh; . /kit/src/modes/install.sh; trap - EXIT; inst_refuse_bridge' 2>&1 </dev/null)
+t "no SDM_BRIDGE anywhere -> continue" "$?" 0; has "clean host reported" "$out" "no bridge or bridged proxy worker settings"
+printf 'SDM_HOME=/home/sdm/.sdm
+SDM_BRIDGE=local
+' > /etc/sysconfig/sdm-worker
+out=$(guard); t "bridge env file -> 3" "$?" 3
+has "bridge named with its file" "$out" "/etc/sysconfig/sdm-worker: SDM_BRIDGE=local, a bridge worker"
+has "says nothing changed" "$out" "Nothing has been changed."
+has "points at sdm install --bridge" "$out" "sdm install --worker --bridge"
+printf 'SDM_BRIDGE=""
+' > /etc/sysconfig/sdm-worker
+out=$(env -u SDM_BRIDGE bash -c '. /kit/src/lib/common.sh; . /kit/src/modes/install.sh; trap - EXIT; inst_refuse_bridge' 2>&1 </dev/null)
+t "empty SDM_BRIDGE is a standard worker" "$?" 0
+rm -f /etc/sysconfig/sdm-worker
+out=$(SDM_BRIDGE=bridges.internal:443 guard); t "SDM_BRIDGE in the shell -> 3" "$?" 3
+has "inside worker named" "$out" "your shell: SDM_BRIDGE=bridges.internal:443, a bridged proxy worker that dials out to the bridges at bridges.internal:443"
+mkdir -p /tmp/kit-fake-sdm; cp /bin/bash /tmp/kit-fake-sdm/sdm
+SDM_BRIDGE=bridges.internal:8443 /tmp/kit-fake-sdm/sdm -c 'sleep 30; :' worker & gp1=$!
+/tmp/kit-fake-sdm/sdm -c 'sleep 30; :' worker --bridge local & gp2=$!
+sleep 0.5
+out=$(env -u SDM_BRIDGE bash -c '. /kit/src/lib/common.sh; . /kit/src/modes/install.sh; trap - EXIT; inst_refuse_bridge' 2>&1 </dev/null)
+t "running bridged workers -> 3" "$?" 3
+has "process environment found" "$out" "process $gp1 environment: SDM_BRIDGE=bridges.internal:8443, a bridged proxy worker"
+has "process --bridge flag found" "$out" "process $gp2 arguments: SDM_BRIDGE=local, a bridge worker"
+kill "$gp1" "$gp2" 2>/dev/null; wait "$gp1" "$gp2" 2>/dev/null; rm -rf /tmp/kit-fake-sdm
+[ -z "$gb" ] || { cp -p "$gb" /etc/sysconfig/sdm-worker; rm -f "$gb"; }
+t "role names" "$(kit_bridge_role ''),$(kit_bridge_role local),$(kit_bridge_role b:1)" "standard,bridge,bridged_proxy"
 
 # ---- 1c. egress proxy and proxy CA: one question only when this shell has a proxy
 PXPW='Pr0xy-pa55'; PXURL="http://svc-proxy:$PXPW@proxy.corp.example:3128"
