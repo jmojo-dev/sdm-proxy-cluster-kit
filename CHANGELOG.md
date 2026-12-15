@@ -44,6 +44,10 @@ The fields outside `report`, the exit codes and `meta.contract` (`"1"`) are unch
 
 - Some curl versions report a TLS handshake that stalls as "Connection timed out", the same words they use when TCP never connects. Amazon Linux 2023's curl 8.21 is one. On those hosts, `check` reported a load balancer that accepted the connection and then stalled as a firewall dropping traffic. It now tests TCP directly to tell the two apart.
 
+### License
+
+The kit now has a [license](https://github.com/jmojo-dev/sdm-proxy-cluster-kit/blob/v0.3.0/LICENSE). You may run unmodified releases by the documented installation methods and read the source. You may not modify, reuse or redistribute it without written permission. Support covers only unmodified releases run as documented.
+
 ### Upgrading
 
 Run `install` again on each worker. It keeps your settings, and it restarts the worker only when a setting changes, such as turning on the health check with `SDM_ORCHESTRATOR_PROBES=:9090`. A restart drops the worker's active sessions.

@@ -380,3 +380,7 @@ gh release verify-asset v<version> ./install.sh --repo jmojo-dev/sdm-proxy-clust
 gh attestation verify ./install.sh --repo jmojo-dev/sdm-proxy-cluster-kit \
   --signer-workflow jmojo-dev/sdm-proxy-cluster-kit/.github/workflows/release.yml
 ```
+
+## License
+
+The kit is source-available, not open source. You may run unmodified releases by the installation methods documented here, on systems you administer, and read the source to verify it. You may not modify it, run a modified copy, reuse parts of it, or redistribute it without written permission. Support covers only unmodified releases run as documented. See [LICENSE](LICENSE) for the terms.
