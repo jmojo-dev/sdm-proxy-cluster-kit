@@ -44,7 +44,7 @@ role_worker() {
   ck_worker SDM_HOME=/home/sdm/.sdm SDM_LOG_OUTPUT=stdout "$@"
   for d in /proc/[0-9]*; do [ "$(readlink "$d/exe" 2>/dev/null)" = "$CK_FAKE" ] && echo "${d#/proc/}" > /tmp/ck-mainpid; done
 }
-ck_json() { env KIT_NONINTERACTIVE=1 NO_COLOR=1 KIT_CHECK_DELINEA=no "$P" "$@" bash "$CK_KIT" check --json > "$O" 2> "$E" </dev/null; echo $?; }
+ck_json() { env KIT_NONINTERACTIVE=1 NO_COLOR=1 KIT_CHECK_DELINEA=no "$P" bash "$CK_KIT" check --json > "$O" 2> "$E" </dev/null; echo $?; }
 
 # ---- 1: standard worker with a working health check
 role_worker SDM_ORCHESTRATOR_PROBES=127.0.0.1:8080

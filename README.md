@@ -21,7 +21,7 @@ It does the parts of `sdm install --worker` that people usually get wrong by han
 Run this on the target host as a user that can `sudo`. It needs only `curl`, `sha256sum` and `bash`, which every supported OS ships. It downloads v0.3.0 to a temporary file, checks it against the SHA-256 printed here, and runs it only if they match.
 
 ```bash
-f=$(mktemp) && curl -fsSL --proto '=https' --proto-redir '=https' -o "$f" https://github.com/jmojo-dev/sdm-proxy-cluster-kit/releases/download/v0.3.0/install.sh && echo "534a0bfa609bfced2cf1cee9b0749b2bd7f3c6f4075c1bfaa8c8da22c7cdf364  $f" | sha256sum -c - && sudo bash "$f"
+f=$(mktemp) && curl -fsSL --proto '=https' --proto-redir '=https' -o "$f" https://github.com/jmojo-dev/sdm-proxy-cluster-kit/releases/download/v0.3.0/install.sh && echo "895e31fc16fab780aafba1f48831ecb59a453cb83e21a02680a57e77d3cb10f1  $f" | sha256sum -c - && sudo bash "$f"
 ```
 
 You should see `...: OK` before the installer starts. If the file was changed or cut short, `sha256sum` prints `FAILED` and nothing runs. The checksum is part of this README on purpose: don't swap it for one downloaded from the release in the same command, because anyone who could replace `install.sh` could replace that file too.

@@ -1115,15 +1115,15 @@ chk_dl_compare() {
 # 22, uses no credentials, and cannot test StrongDM's own routing to the resource.
 chk_resources() {
   local t n=0 max=20
-  local -a list=()
+  local -a targets=()
   kit_section "6. Resource reachability (network connectivity only: DNS and TCP)"
   info "tests whether this host can resolve a resource's name and open a TCP connection to its port."
   note "It does not log in, check credentials, or connect through StrongDM: a pass means the network path is open, nothing more."
   if [ -n "$(kit_trim "${KIT_TARGETS:-}")" ]; then
-    read -r -a list <<<"${KIT_TARGETS//,/ }"
+    read -r -a targets <<<"${KIT_TARGETS//,/ }"
     info "resources: using \$KIT_TARGETS from the environment"
-    if [ ${#list[@]} -gt $max ]; then info "testing the first $max of ${#list[@]}"; list=("${list[@]:0:$max}"); fi
-    for t in "${list[@]}"; do chk_target resource "$t" ""; done
+    if [ ${#targets[@]} -gt $max ]; then info "testing the first $max of ${#targets[@]}"; targets=("${targets[@]:0:$max}"); fi
+    for t in "${targets[@]}"; do chk_target resource "$t" ""; done
     return 0
   fi
   if kit_noninteractive; then
