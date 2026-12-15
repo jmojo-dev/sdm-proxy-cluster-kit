@@ -328,7 +328,7 @@ On every push and pull request, CI runs the build check, shellcheck and actionli
 
 ### Cutting a release
 
-Bump `VERSION`, rebuild, add `tests/results/<version>.md`, merge to `main`, then tag: `git tag v<version> && git push origin v<version>`. The release workflow checks that the tag matches `VERSION`, reruns CI, attests build provenance, waits for a maintainer to approve the `release` environment, publishes `dist/` as an immutable release, and verifies what it published. Check a download with:
+Bump `VERSION`, rebuild, add a `## <version>` section to `CHANGELOG.md` (the release notes; a tag without one is refused) and `tests/results/<version>.md`, merge to `main`, then tag: `git tag v<version> && git push origin v<version>`. The release workflow checks that the tag matches `VERSION`, reruns CI, attests build provenance, waits for a maintainer to approve the `release` environment, publishes `dist/` as an immutable release, and verifies what it published. Check a download with:
 
 ```bash
 gh release verify-asset v<version> ./install.sh --repo jmojo-dev/sdm-proxy-cluster-kit

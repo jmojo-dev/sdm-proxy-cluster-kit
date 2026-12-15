@@ -89,6 +89,16 @@ t_hasnt "3: earlier zero ignored" "$O" "linkCount=0"
 printf '%s\n' 'level=info msg="[cli.Worker] running bridge worker"' 'level=info msg="bridge monitor" linkCount=3 clientConnectionCount=3' > /tmp/ck-journal
 rc=$(ck_run "$O" KIT_CHECK_DELINEA=no "$P")
 t_has "3: all tunnels busy warns" "$O" "every tunnel from bridged proxy workers is carrying a client"
+# A bridge with no tunnels accepts a client and holds it silently (up to 30 s) while it waits for one.
+"$CK_PY" -c 'import socket,time
+s=socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1); s.bind(("127.0.0.1",8444)); s.listen(5); c=[]
+while True: c.append(s.accept()[0])' & holder=$!
+role_worker SDM_BRIDGE=local SDM_BIND_ADDRESS=127.0.0.1:8444
+printf '%s\n' 'level=info msg="[cli.Worker] running bridge worker"' 'level=info msg="bridge monitor" linkCount=0 clientConnectionCount=0' > /tmp/ck-journal
+rc=$(ck_run "$O" KIT_CHECK_DELINEA=no KIT_ADVERTISED_ADDRESS=127.0.0.1:8444 "$P")
+t_has "3: stalled TLS on a bridge blames missing tunnels" "$O" "a bridge holds each client until a tunnel from a bridged proxy worker is free, so it probably has none"
+t_hasnt "3: not called a non-worker" "$O" "whatever accepted it is not a worker answering TLS"
+kill "$holder" 2>/dev/null; wait "$holder" 2>/dev/null
 
 # ---- 4: bridged proxy worker: bridges reachable, then not; tunnel errors counted
 role_worker SDM_BRIDGE=127.0.0.1:8443 SDM_BIND_ADDRESS=:9999

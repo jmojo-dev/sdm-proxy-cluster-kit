@@ -12,7 +12,7 @@
 | `tools/build.sh` | Assembles the shared library, alphabetically ordered modes and dispatcher, validates the embedded copies and emits the checksum manifest. Output is byte-reproducible (needs GNU gzip). |
 | `tools/templates/` | Source templates for the bootstrap, paste payload and generated README. |
 | `tests/<mode>/` | Container and systemd tests per mode, plus `tests/build/`. The check fixture serves a local test vault and a stand-in worker over TLS. |
-| `.github/workflows/` | `ci.yml` checks that committed artifacts match a rebuild, lints, and runs every test on amd64 and arm64. `release.yml` publishes a tag after CI, provenance and an environment approval. |
+| `.github/workflows/` | `ci.yml` checks that committed artifacts match a rebuild, lints, and runs every test on amd64 and arm64. `release.yml` publishes a tag after CI, provenance and an environment approval, with the tag's `CHANGELOG.md` section as its notes. |
 
 The README lists the current entry points, environment variables and verification procedure. Edit the source and templates, then run `tools/build.sh` to regenerate the artifacts.
 

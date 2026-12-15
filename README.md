@@ -21,7 +21,7 @@ It does the parts of `sdm install --worker` that people usually get wrong by han
 Run this on the target host as a user that can `sudo`. It needs only `curl`, `sha256sum` and `bash`, which every supported OS ships. It downloads v0.3.0 to a temporary file, checks it against the SHA-256 printed here, and runs it only if they match.
 
 ```bash
-f=$(mktemp) && curl -fsSL --proto '=https' --proto-redir '=https' -o "$f" https://github.com/jmojo-dev/sdm-proxy-cluster-kit/releases/download/v0.3.0/install.sh && echo "2ac1fa6eabe598b88e5a4fea8e9637d7838f6027d473d4d167e80d78bcaacdff  $f" | sha256sum -c - && sudo bash "$f"
+f=$(mktemp) && curl -fsSL --proto '=https' --proto-redir '=https' -o "$f" https://github.com/jmojo-dev/sdm-proxy-cluster-kit/releases/download/v0.3.0/install.sh && echo "534a0bfa609bfced2cf1cee9b0749b2bd7f3c6f4075c1bfaa8c8da22c7cdf364  $f" | sha256sum -c - && sudo bash "$f"
 ```
 
 You should see `...: OK` before the installer starts. If the file was changed or cut short, `sha256sum` prints `FAILED` and nothing runs. The checksum is part of this README on purpose: don't swap it for one downloaded from the release in the same command, because anyone who could replace `install.sh` could replace that file too.
@@ -373,7 +373,7 @@ On every push and pull request, CI runs the build check, shellcheck and actionli
 
 ### Cutting a release
 
-Bump `VERSION`, rebuild, add `tests/results/<version>.md`, merge to `main`, then tag: `git tag v<version> && git push origin v<version>`. The release workflow checks that the tag matches `VERSION`, reruns CI, attests build provenance, waits for a maintainer to approve the `release` environment, publishes `dist/` as an immutable release, and verifies what it published. Check a download with:
+Bump `VERSION`, rebuild, add a `## <version>` section to `CHANGELOG.md` (the release notes; a tag without one is refused) and `tests/results/<version>.md`, merge to `main`, then tag: `git tag v<version> && git push origin v<version>`. The release workflow checks that the tag matches `VERSION`, reruns CI, attests build provenance, waits for a maintainer to approve the `release` environment, publishes `dist/` as an immutable release, and verifies what it published. Check a download with:
 
 ```bash
 gh release verify-asset v<version> ./install.sh --repo jmojo-dev/sdm-proxy-cluster-kit

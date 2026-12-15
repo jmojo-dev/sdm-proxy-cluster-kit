@@ -659,7 +659,7 @@ or make the worker listen on $port: set SDM_BIND_ADDRESS=:$port in $CHK_ENVFILE,
 
 # chk_adv_connect HOST PORT : TCP + TLS to the Advertised Address, each failure with its likely cause.
 chk_adv_connect() {
-  local h=$1 p=$2 url out rc w e e2 code tls lp=${CHK_LPORT:-<listen port>} where
+  local h=$1 p=$2 url out rc w e e2 code tls stalled lp=${CHK_LPORT:-<listen port>} where
   if ! kit_have curl; then info "curl is not installed: connection to the Advertised Address not tested"; return 0; fi
   url="https://$h:$p/"; [[ $h == *:* ]] && url="https://[$h]:$p/"
   where="if it points at this host: make the worker listen on $p, or set the Advertised Address port to $lp
@@ -683,13 +683,22 @@ if it is a load balancer: give it a TCP listener on $p that forwards to port $lp
              "check the routing, security groups and network ACLs between this host and $h";;
          *) chk_fail "could not connect to the Advertised Address $h:$p" "$where";;
        esac;;
-    28) case $e in   # curl 7.29 "Operation timed out ... bytes received", 7.8x "SSL connection timeout": connected, TLS stalled
-         *SSL*|*[Oo]peration\ timed*) chk_fail "connected to the Advertised Address $h:$p, but the TLS handshake did not finish within 10s: whatever accepted it is not a worker answering TLS" \
-             "check that $h:$p forwards to port $lp on a running worker (load balancer target port and target health)";;
-         *) chk_fail "connection to the Advertised Address $h:$p timed out: a firewall or security group drops the traffic, or nothing answers there" \
-             "allow inbound tcp/$p to $h (security group / firewall / network ACL)
-for a load balancer: check its listener on $p and that its targets are healthy on port $lp";;
-       esac;;
+    28) # TCP connected but TLS stalled, or no TCP at all? curl 7.29 says "Operation timed out ... bytes
+        # received" and 7.8x "SSL connection timeout"; 8.x counts the handshake in its connect timeout and
+        # says "Connection timed out" either way, so ask TCP directly when the text doesn't say.
+       stalled=0
+       case $e in *SSL*|*[Oo]peration\ timed*) stalled=1;; *) chk_tcp_probe "$h" "$p"; [ "$CHK_TP" = open ] && stalled=1;; esac
+       if [ "$stalled" = 1 ] && [ "$CHK_ROLE" = bridge ]; then   # a bridge holds a client up to 30 s for a tunnel
+         chk_fail "connected to the Advertised Address $h:$p, but the TLS handshake did not finish within 10s: a bridge holds each client until a tunnel from a bridged proxy worker is free, so it probably has none" \
+           "see the bridge's tunnel count in section 4; start the bridged proxy workers (SDM_BRIDGE=$h:$p) and run this check on one of them"
+       elif [ "$stalled" = 1 ]; then
+         chk_fail "connected to the Advertised Address $h:$p, but the TLS handshake did not finish within 10s: whatever accepted it is not a worker answering TLS" \
+           "check that $h:$p forwards to port $lp on a running worker (load balancer target port and target health)"
+       else
+         chk_fail "connection to the Advertised Address $h:$p timed out: a firewall or security group drops the traffic, or nothing answers there" \
+           "allow inbound tcp/$p to $h (security group / firewall / network ACL)
+for a load balancer: check its listener on $p and that its targets are healthy on port $lp"
+       fi;;
     6) chk_fail "curl could not resolve $h although getent can" "getent ahosts $h; cat /etc/resolv.conf";;
     *) if [ "$tls" = 1 ]; then ok "TLS handshake with $h:$p completed"
          note "but no HTTP answer followed (curl exit $rc); a StrongDM worker answers HTTP 404"
